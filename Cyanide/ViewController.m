@@ -1,4 +1,4 @@
-//
+////
 //  ViewController.m
 //  Cyanide
 //
@@ -49,7 +49,7 @@ static uint64_t remote_sel(const char *name)
 static uint64_t remote_getClass(const char *name)
 {
     uint64_t str = remote_alloc_str(name);
-    cls = do_remote_call_stable(5, "objc_getClass", str, 0,0,0,0,0,0,0);
+    uint64_t cls = do_remote_call_stable(5, "objc_getClass", str, 0,0,0,0,0,0,0);
     do_remote_call_stable(5, "free", str, 0,0,0,0,0,0,0);
     return cls;
 }
@@ -219,7 +219,6 @@ int escape_sbx_demo3(void) {
     research_amfi(proc_find_by_name("misd"));
     
     
-    
 
     printf("Listing /var/mobile ...\n");
     NSArray *folderContents = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/var/mobile" error:nil];
@@ -246,14 +245,12 @@ int escape_sbx_demo3(void) {
 
 @end
 
-// =====================================================================
+//=====================================================================
 //  BenchL — standalone IPA that attaches to the stock PUBG process.
 //  Flow: kexploit_opa334() → borrow SpringBoard sandbox extension (rw /)
 //        → stage Bench.dylib in PUBG's Documents → remote dlopen in
 //        ShadowTrackerExtra.
-// =====================================================================
-
-#import <stdarg.h>
+//=====================================================================#import <stdarg.h>
 
 static UITextView *g_bench_log_view = nil;
 
@@ -296,31 +293,9 @@ static NSString *benchl_find_pubg_container(void) {
         NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
         NSString *ident = meta[@"MCMMetadataIdentifier"];
         if (!ident) continue;
-        // Exact match first
         BOOL known = [wanted containsObject:ident];
-        // Substring match: check if identifier contains vng, pubg, or zingalo
-        NSString *low = ident.lowercaseString;
-        BOOL looksLike = [low rangeOfString:@"vng"].location != NSNotFound || [low rangeOfString:@"pubg"].location != NSNotFound || [low rangeOfString:@"zingalo"].location != NSNotFound;
-        if (known || looksLike) {
-            benchl_log(@\"found container id=%@ known=%d path=%\", ident, known ? 1 : 0, d);
-            if (known || looksLike) return [base stringByAppendingPathComponent:d];
-        }
-    }
-    // fallback: try to find any container whose identifier contains vng/pubg/zingalo
-    NSString *base2 = @"/var/mobile/Containers/Data/Application";
-    NSError *listErr2 = nil;
-    NSArray<NSString *> *dirs2 = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:base2 error:&listErr2];
-    for (NSString *d in dirs2) {
-        NSString *metaPath = [base2 stringByAppendingPathComponent:
-            [d stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
-        NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
-        NSString *ident = meta[@"MCMMetadataIdentifier"];
-        if (!ident) continue;
-        NSString *low = ident.lowercaseString;
-        if ([low rangeOfString:@"vng"].location != NSNotFound || [low rangeOfString:@"pubg"].location != NSNotFound || [low rangeOfString:@"zingalo"].location != NSNotFound) {
-            benchl_log(@\"fallback matched container id=%\", ident);
-            return [base2 stringByAppendingPathComponent:d];
-        }
+        benchl_log(@"container id=%@ known=%d", ident, known ? 1 : 0);
+        if (known) return [base stringByAppendingPathComponent:d];
     }
     benchl_log(@"no PUBG container matched");
     return nil;
@@ -372,23 +347,8 @@ static void benchl_flow(void) {
     if (!wrote) return;
 
     // 4) Remote dlopen inside the stock PUBG process.
-    // Try multiple possible process names.
-    NSArray *procNames = @[
-        @"ShadowTrackerExtra",
-        @"PUBGMobile",
-        @"PUBG",
-        @"ShadowTracker"
-    ];
-    BOOL attached = NO;
-    for (NSString *pn in procNames) {
-        if (init_remote_call(pn.UTF8String, false) == 0) {
-            attached = YES;
-            benchl_log(@"attached to process=%@, pid=%d", pn, remote_call_current_pid());
-            break;
-        }
-    }
-    if (!attached) {
-        benchl_log(@"PUBG process not running (tried %@)", procNames);
+    if (init_remote_call("ShadowTrackerExtra", false) != 0) {
+        benchl_log(@"PUBG process not running (ShadowTrackerExtra)");
         return;
     }
     benchl_log(@"remote call live in pid=%d", remote_call_current_pid());
