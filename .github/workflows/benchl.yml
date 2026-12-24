@@ -1,0 +1,46 @@
+name: benchl-ios
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "Cyanide/**"
+      - "bench/**"
+      - "scripts/**"
+      - ".github/workflows/benchl.yml"
+      - "Cyanide.xcodeproj/**"
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: build app
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build.sh
+          ./scripts/build.sh
+
+      - name: stage dylib + pack unsigned ipa
+        run: |
+          set -euo pipefail
+          APP=$(find build/DerivedData/Build/Products -maxdepth 2 -name '*.app' -type d | head -n1)
+          test -n "$APP"
+          echo "APP=$APP"
+          mkdir -p "$APP/Frameworks"
+          cp bench/Bench.dylib "$APP/Frameworks/Bench.dylib"
+          ls -lh "$APP/Frameworks/Bench.dylib"
+          rm -rf stage
+          mkdir -p stage/Payload
+          cp -R "$APP" stage/Payload/
+          rm -f BenchL-unsigned.ipa
+          (cd stage && zip -qry ../BenchL-unsigned.ipa Payload)
+          ls -lh BenchL-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchl-ipa
+          path: BenchL-unsigned.ipa
+          if-no-files-found: error
