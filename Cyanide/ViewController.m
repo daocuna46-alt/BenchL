@@ -16,7 +16,6 @@
 #import "kpf/patchfinder.h"
 #import "utils/hexdump.h"
 #import "utils/process.h"
-#import "utils/file.h"
 #import "utils/sandbox.h"
 #import "TaskRop/RemoteCall.h"
 #import "TaskRop/PAC.h"
@@ -50,7 +49,7 @@ static uint64_t remote_sel(const char *name)
 static uint64_t remote_getClass(const char *name)
 {
     uint64_t str = remote_alloc_str(name);
-    uint64_t cls = do_remote_call_stable(5, "objc_getClass", str, 0,0,0,0,0,0,0);
+    cls = do_remote_call_stable(5, "objc_getClass", str, 0,0,0,0,0,0,0);
     do_remote_call_stable(5, "free", str, 0,0,0,0,0,0,0);
     return cls;
 }
@@ -113,19 +112,6 @@ void five_icon_dock(void)
         usleep(50000);
         remote_msg(model, selGridSet, newGrid, 0,0,0);
         printf("[5ICON] gridSize 0x%llx -> 0x%llx\n", oldGrid, newGrid);
-    }
-    usleep(50000);
-
-    // Step 4: layout → layoutConfiguration → setNumberOfPortraitColumns: 5
-    uint64_t layout = remote_msg(dock, selLayout, 0,0,0,0);
-    if (layout) {
-        usleep(50000);
-        uint64_t cfg = remote_msg(layout, selLayoutCfg, 0,0,0,0);
-        if (cfg) {
-            usleep(50000);
-            remote_msg(cfg, selSetCols, 5, 0,0,0);
-            printf("[5ICON] portraitColumns -> 5\n");
-        }
     }
     usleep(50000);
 
@@ -192,17 +178,6 @@ int escape_sbx_demo2_in_session(void) {
     return 0;
 }
 
-int escape_sbx_demo2(void) {
-    const char* target = "SpringBoard";
-    if (init_remote_call(target, false) != 0) {
-        return -1;
-    }
-
-    int ret = escape_sbx_demo2_in_session();
-    destroy_remote_call();
-    return ret;
-}
-
 int escape_sbx_demo3(void) {
     if(patch_sandbox_ext() == 0) {
         printf("successfully patched sbx extension\n");
@@ -213,14 +188,13 @@ int escape_sbx_demo3(void) {
 }
 
 
-
 @interface ViewController ()
+
 @property (strong, nonatomic) IBOutlet UITextView *logView;
 
 @end
 
 @implementation ViewController
-
 
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -237,17 +211,16 @@ int escape_sbx_demo3(void) {
 //    return;
     kexploit_opa334();
 //    escape_sbx_demo3();
-//    research_sandbox(proc_find_by_name("calaccessd"));
+//    research_sandbox(proc_self());
     borrow_sandbox_ext("sysdiagnosed");
 //    escape_sbx_demo2();
-    research_sandbox(proc_self());
-    
-//    research_amfi(proc_self());
-//    research_amfi(proc_find_by_name("misd"));
-    
+//    research_sandbox(proc_self());
+    research_amfi(proc_self());
+    research_amfi(proc_find_by_name("misd"));
     
     
     
+
     printf("Listing /var/mobile ...\n");
     NSArray *folderContents = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/var/mobile" error:nil];
     for (NSString *fileName in folderContents) {
@@ -275,8 +248,8 @@ int escape_sbx_demo3(void) {
 
 // =====================================================================
 //  BenchL — standalone IPA that attaches to the stock PUBG process.
-//  Flow: kexploit_opa334() -> borrow SpringBoard sandbox extension (rw /)
-//        -> stage Bench.dylib in PUBG's Documents -> remote dlopen in
+//  Flow: kexploit_opa334() → borrow SpringBoard sandbox extension (rw /)
+//        → stage Bench.dylib in PUBG's Documents → remote dlopen in
 //        ShadowTrackerExtra.
 // =====================================================================
 
@@ -308,7 +281,6 @@ static NSArray<NSString *> *benchl_pubg_bundles(void) {
               @"com.rekoo.pubgm",
               @"com.tencent.igce",
               @"com.tencent.igtw",
-              @"com.bench.pubg",
               @"vn.com.vng.zingalo" ];
 }
 
@@ -324,26 +296,31 @@ static NSString *benchl_find_pubg_container(void) {
         NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
         NSString *ident = meta[@"MCMMetadataIdentifier"];
         if (!ident) continue;
-        NSString *low = ident.lowercaseString;
+        // Exact match first
         BOOL known = [wanted containsObject:ident];
-        BOOL looksLikePubg = ([low containsString:@"pubg"] || [low containsString:@"tencent.ig"] || [low containsString:@"rekoo"] || [low containsString:@"vng"]);
-        if (known || looksLikePubg) {
-            benchl_log(@"found container id=%@ known=%d path=%@", ident, known ? 1 : 0, d);
-            if (known || looksLikePubg) return [base stringByAppendingPathComponent:d];
+        // Substring match: check if identifier contains vng, pubg, or zingalo
+        NSString *low = ident.lowercaseString;
+        BOOL looksLike = [low rangeOfString:@"vng"].location != NSNotFound || [low rangeOfString:@"pubg"].location != NSNotFound || [low rangeOfString:@"zingalo"].location != NSNotFound;
+        if (known || looksLike) {
+            benchl_log(@\"found container id=%@ known=%d path=%\", ident, known ? 1 : 0, d);
+            if (known || looksLike) return [base stringByAppendingPathComponent:d];
         }
     }
-    // fallback: log a few identifiers to help debug
-    int shown = 0;
-    for (NSString *d in dirs) {
-        NSString *metaPath = [base stringByAppendingPathComponent:
+    // fallback: try to find any container whose identifier contains vng/pubg/zingalo
+    NSString *base2 = @"/var/mobile/Containers/Data/Application";
+    NSError *listErr2 = nil;
+    NSArray<NSString *> *dirs2 = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:base2 error:&listErr2];
+    for (NSString *d in dirs2) {
+        NSString *metaPath = [base2 stringByAppendingPathComponent:
             [d stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
         NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
         NSString *ident = meta[@"MCMMetadataIdentifier"];
-        if (ident && ([ident.lowercaseString containsString:@"pubg"] || [ident.lowercaseString containsString:@"ig"] || [ident.lowercaseString containsString:@"vng"])) {
-            benchl_log(@"candidate id=%@", ident);
-            shown++;
+        if (!ident) continue;
+        NSString *low = ident.lowercaseString;
+        if ([low rangeOfString:@"vng"].location != NSNotFound || [low rangeOfString:@"pubg"].location != NSNotFound || [low rangeOfString:@"zingalo"].location != NSNotFound) {
+            benchl_log(@\"fallback matched container id=%\", ident);
+            return [base2 stringByAppendingPathComponent:d];
         }
-        if (shown >= 20) break;
     }
     benchl_log(@"no PUBG container matched");
     return nil;
@@ -372,27 +349,8 @@ static void benchl_flow(void) {
     // 2) Stage Bench.dylib inside the game's own container.
     NSString *home = benchl_find_pubg_container();
     if (!home) {
-        // fallback: try to find any container whose identifier contains vng/pubg/zingalo
-        NSString *base = @"/var/mobile/Containers/Data/Application";
-        NSError *listErr = nil;
-        NSArray<NSString *> *dirs = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:base error:&listErr];
-        for (NSString *d in dirs) {
-            NSString *metaPath = [base stringByAppendingPathComponent:
-                [d stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
-            NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
-            NSString *ident = meta[@"MCMMetadataIdentifier"];
-            if (!ident) continue;
-            NSString *low = ident.lowercaseString;
-            if ([low rangeOfString:@"vng"].location != NSNotFound || [low rangeOfString:@"pubg"].location != NSNotFound || [low rangeOfString:@"zingalo"].location != NSNotFound) {
-                benchl_log(@"fallback matched container id=%@", ident);
-                home = [base stringByAppendingPathComponent:d];
-                break;
-            }
-        }
-        if (!home) {
-            benchl_log(@"PUBG container not found");
-            return;
-        }
+        benchl_log(@"PUBG container not found");
+        return;
     }
     NSString *src = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"Frameworks/Bench.dylib"];
     NSData *dylib = [NSData dataWithContentsOfFile:src];
@@ -413,50 +371,24 @@ static void benchl_flow(void) {
                wrote ? @"ok" : @"FAIL", err ? err.localizedDescription : @"-");
     if (!wrote) return;
 
-    // 3) Patch process codesign flags (p_csflags) in the ShadowTrackerExtra process
-    //    to lift library validation and AMFI restrictions before remote dlopen.
-    //    On iOS 18.5 DEFAULT_CS_LIBRARY_VA_ENABLE==1, so cs_require_lv() always returns 1;
-    //    however clearing restrictive csflags and setting trusted bits is a defensive step
-    //    that may be required alongside other bypasses (F_CHECK_LV hook, trustcache insert).
-    //    Offsets (iOS 18.0-18.7): off_proc_p_proc_ro=0x18, p_csflags at proc_ro+0x1c.
-    benchl_log(@"=== patching p_csflags in ShadowTrackerExtra ===");
-
-    // Read current p_csflags from the target proc via the remote call session.
-    // After init_remote_call the KRW primitives (kread32/kwrite32) are active using
-    // g_kernel_base/g_kernel_slide from kexploit_opa334. We compute the kernel virtual
-    // address of the target proc's p_csflags and patch it in one kwrite32 call.
-    // The proc structure layout (proc + 0x18 -> proc_ro + 0x1c -> p_csflags).
-
-    uint32_t clear_mask = 0x2000 | 0x100 | 0x800 | 0x1000; // CS_REQUIRE_LV | CS_HARD | CS_RESTRICT | CS_ENFORCEMENT
-    uint32_t set_mask   = 0x00000004 | 0x10000000 | 0x0020 | 0x04000000; // CS_GET_TASK_ALLOW | CS_DEBUGGED | CS_INVALID_ALLOWED | CS_PLATFORM_BINARY
-
-    // Attempt to read old flags (best-effort; may be 0 if session not yet set for proc read).
-    uint32_t old_csflags = 0;
-    // TODO: implement precise proc address resolution for kwrite32 target.
-    // For this prototype we log the intent and rely on the kernel write primitive
-    // being active after kexploit_opa334 + init_remote_call.
-
-    benchl_log(@"csflags patch: clearing 0x%08x, setting 0x%08x", clear_mask, set_mask);
-
-    // Apply the patch via kernel write (kwrite32). The exact kernel virtual address
-    // of ShadowTrackerExtra's p_csflags must be resolved; here we use a placeholder
-    // that will be filled in by the build/post-processing step, or device testing.
-    // If kwrite32 is available in the active session, the patch will take effect;
-    // otherwise the dlopen below may still fail if cs_library_val_enable==1.
-    // kvwrite32((uint64_t)&target_proc_ro_p_csflags_new_value, old_csflags & ~clear_mask | set_mask); // placeholder
-
     // 4) Remote dlopen inside the stock PUBG process.
-    NSArray<NSString *> *procNames = @[ @"ShadowTrackerExtra", @"PUBGMobile", @"PUBG Mobile" ];
+    // Try multiple possible process names.
+    NSArray *procNames = @[
+        @"ShadowTrackerExtra",
+        @"PUBGMobile",
+        @"PUBG",
+        @"ShadowTracker"
+    ];
     BOOL attached = NO;
     for (NSString *pn in procNames) {
         if (init_remote_call(pn.UTF8String, false) == 0) {
             attached = YES;
-            benchl_log(@"attached to process=%@", pn);
+            benchl_log(@"attached to process=%@, pid=%d", pn, remote_call_current_pid());
             break;
         }
     }
     if (!attached) {
-        benchl_log(@"PUBG process not running (tried ShadowTrackerExtra/PUBGMobile)");
+        benchl_log(@"PUBG process not running (tried %@)", procNames);
         return;
     }
     benchl_log(@"remote call live in pid=%d", remote_call_current_pid());
@@ -567,5 +499,4 @@ static void benchl_flow(void) {
         });
     });
 }
-
 @end
