@@ -307,7 +307,8 @@ static NSArray<NSString *> *benchl_pubg_bundles(void) {
               @"com.pubg.krmobile",
               @"com.rekoo.pubgm",
               @"com.tencent.igce",
-              @"com.tencent.igtw" ];
+              @"com.tencent.igtw",
+              @"com.bench.pubg" ];
 }
 
 static NSString *benchl_find_pubg_container(void) {
