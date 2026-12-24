@@ -313,17 +313,37 @@ static NSArray<NSString *> *benchl_pubg_bundles(void) {
 static NSString *benchl_find_pubg_container(void) {
     NSString *base = @"/var/mobile/Containers/Data/Application";
     NSArray<NSString *> *wanted = benchl_pubg_bundles();
-    NSArray<NSString *> *dirs = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:base error:nil];
+    NSError *listErr = nil;
+    NSArray<NSString *> *dirs = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:base error:&listErr];
+    benchl_log(@"containers listed=%lu err=%@", (unsigned long)dirs.count, listErr ? listErr.localizedDescription : @"-");
     for (NSString *d in dirs) {
         NSString *metaPath = [base stringByAppendingPathComponent:
             [d stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
         NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
         NSString *ident = meta[@"MCMMetadataIdentifier"];
-        if (ident && [wanted containsObject:ident]) {
-            benchl_log(@"container id=%@", ident);
-            return [base stringByAppendingPathComponent:d];
+        if (!ident) continue;
+        NSString *low = ident.lowercaseString;
+        BOOL known = [wanted containsObject:ident];
+        BOOL looksLikePubg = ([low containsString:@"pubg"] || [low containsString:@"tencent.ig"] || [low containsString:@"rekoo"] || [low containsString:@"vng"]);
+        if (known || looksLikePubg) {
+            benchl_log(@"found container id=%@ known=%d path=%@", ident, known ? 1 : 0, d);
+            if (known || looksLikePubg) return [base stringByAppendingPathComponent:d];
         }
     }
+    // fallback: log a few identifiers to help debug
+    int shown = 0;
+    for (NSString *d in dirs) {
+        NSString *metaPath = [base stringByAppendingPathComponent:
+            [d stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
+        NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
+        NSString *ident = meta[@"MCMMetadataIdentifier"];
+        if (ident && ([ident.lowercaseString containsString:@"pubg"] || [ident.lowercaseString containsString:@"ig"] || [ident.lowercaseString containsString:@"vng"])) {
+            benchl_log(@"candidate id=%@", ident);
+            shown++;
+        }
+        if (shown >= 20) break;
+    }
+    benchl_log(@"no PUBG container matched");
     return nil;
 }
 
