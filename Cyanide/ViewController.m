@@ -302,26 +302,26 @@ static NSString *benchl_find_pubg_container(void) {
 }
 
 // Mảng tên process PUBG có thể chạy trên iOS 18.5 - thử theo thứ tự
-static NSString *PUBGProcessNames[] = {
-    @"ShadowTrackerExtra",
-    @"PUBGMobile",
-    @"PUBG",
-    @"ShadowTracker"
+static const char *PUBGProcessNames[] = {
+    "ShadowTrackerExtra",
+    "PUBGMobile",
+    "PUBG",
+    "ShadowTracker"
 };
 
 static int benchl_try_attach_processes(void) {
     int attached = 0;
     for (int i = 0; i < 4; i++) {
         if (init_remote_call(PUBGProcessNames[i], false) == 0) {
-            benchl_log(@"attached to process=%@, pid=%d", PUBGProcessNames[i], remote_call_current_pid());
+            benchl_log(@"attached to process=%s, pid=%d", PUBGProcessNames[i], remote_call_current_pid());
             attached = 1;
             break;
         } else {
-            benchl_log(@"failed to attach to process=%@", PUBGProcessNames[i]);
+            benchl_log(@"failed to attach to process=%s", PUBGProcessNames[i]);
         }
     }
     if (!attached) {
-        benchl_log(@"PUBG process not running (tried %@, %@, %@, %@)", 
+        benchl_log(@"PUBG process not running (tried %s, %s, %s, %s)", 
             PUBGProcessNames[0], PUBGProcessNames[1], PUBGProcessNames[2], PUBGProcessNames[3]);
     }
     return attached;
