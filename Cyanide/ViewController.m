@@ -271,31 +271,31 @@ static void benchl_log(NSString *fmt, ...) {
     });
 }
 
+// Chỉ chứa các bundle ID PUBG thực sự cần thiết
 static NSArray<NSString *> *benchl_pubg_bundles(void) {
     return @[ @"com.tencent.ig",
               @"com.vng.pubgmobile",
-              @"com.pubg.krmobile",
-              @"com.rekoo.pubgm",
-              @"com.tencent.igce",
-              @"com.tencent.igtw",
               @"vn.com.vng.zingalo" ];
 }
 
+// Tìm container đơn giản: chỉ check ID đã biết, không enumerate hết 259 cái
 static NSString *benchl_find_pubg_container(void) {
     NSString *base = @"/var/mobile/Containers/Data/Application";
     NSArray<NSString *> *wanted = benchl_pubg_bundles();
     NSError *listErr = nil;
     NSArray<NSString *> *dirs = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:base error:&listErr];
-    benchl_log(@"containers listed=%lu err=%@", (unsigned long)dirs.count, listErr ? listErr.localizedDescription : @"-");
+    benchl_log(@"containers listed=%lu", (unsigned long)dirs.count);
     for (NSString *d in dirs) {
         NSString *metaPath = [base stringByAppendingPathComponent:
             [d stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
         NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
         NSString *ident = meta[@"MCMMetadataIdentifier"];
         if (!ident) continue;
-        BOOL known = [wanted containsObject:ident];
-        benchl_log(@"container id=%@ known=%d", ident, known ? 1 : 0);
-        if (known) return [base stringByAppendingPathComponent:d];
+        // Chỉ match exact ID quen biết
+        if ([wanted containsObject:ident]) {
+            benchl_log(@"matched container id=%@", ident);
+            return [base stringByAppendingPathComponent:d];
+        }
     }
     benchl_log(@"no PUBG container matched");
     return nil;
@@ -347,7 +347,7 @@ static void benchl_flow(void) {
     if (!wrote) return;
 
     // 4) Remote dlopen inside the stock PUBG process.
-    // Try to attach to the PUBG process via its known executable name.
+    // Sử dụng RTLD_LAZY (0) để tránh crash symbol binding tức immédiat
     if (init_remote_call("ShadowTrackerExtra", false) != 0) {
         benchl_log(@"PUBG process not running (ShadowTrackerExtra)");
         return;
@@ -360,7 +360,7 @@ static void benchl_flow(void) {
         destroy_remote_call();
         return;
     }
-    // Use RTLD_LAZY (0) instead of RTLD_NOW (2) to avoid immediate symbol binding crash
+    // SỬA ĐÃ: Dùng RTLD_LAZY (0) thay RTLD_NOW (2) - an toàn hơn cho iOS 18.5
     uint64_t handle = do_remote_call_stable(30, "dlopen", pathMem, 0, 0, 0, 0, 0, 0, 0);
     benchl_log(@"remote dlopen -> 0x%llx", handle);
     if (handle) {
