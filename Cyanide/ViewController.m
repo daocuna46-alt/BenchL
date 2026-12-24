@@ -347,6 +347,7 @@ static void benchl_flow(void) {
     if (!wrote) return;
 
     // 4) Remote dlopen inside the stock PUBG process.
+    // Try to attach to the PUBG process via its known executable name.
     if (init_remote_call("ShadowTrackerExtra", false) != 0) {
         benchl_log(@"PUBG process not running (ShadowTrackerExtra)");
         return;
@@ -359,7 +360,8 @@ static void benchl_flow(void) {
         destroy_remote_call();
         return;
     }
-    uint64_t handle = do_remote_call_stable(30, "dlopen", pathMem, 2 /*RTLD_NOW*/, 0, 0, 0, 0, 0, 0);
+    // Use RTLD_LAZY (0) instead of RTLD_NOW (2) to avoid immediate symbol binding crash
+    uint64_t handle = do_remote_call_stable(30, "dlopen", pathMem, 0, 0, 0, 0, 0, 0, 0);
     benchl_log(@"remote dlopen -> 0x%llx", handle);
     if (handle) {
         do_remote_call_stable(5, "free", pathMem, 0, 0, 0, 0, 0, 0, 0);
