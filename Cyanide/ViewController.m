@@ -301,6 +301,32 @@ static NSString *benchl_find_pubg_container(void) {
     return nil;
 }
 
+// Mảng tên process PUBG có thể chạy trên iOS 18.5 - thử theo thứ tự
+static NSString *PUBGProcessNames[] = {
+    @"ShadowTrackerExtra",
+    @"PUBGMobile",
+    @"PUBG",
+    @"ShadowTracker"
+};
+
+static int benchl_try_attach_processes(void) {
+    int attached = 0;
+    for (int i = 0; i < 4; i++) {
+        if (init_remote_call(PUBGProcessNames[i], false) == 0) {
+            benchl_log(@"attached to process=%@, pid=%d", PUBGProcessNames[i], remote_call_current_pid());
+            attached = 1;
+            break;
+        } else {
+            benchl_log(@"failed to attach to process=%@", PUBGProcessNames[i]);
+        }
+    }
+    if (!attached) {
+        benchl_log(@"PUBG process not running (tried %@, %@, %@, %@)", 
+            PUBGProcessNames[0], PUBGProcessNames[1], PUBGProcessNames[2], PUBGProcessNames[3]);
+    }
+    return attached;
+}
+
 static void benchl_flow(void) {
     benchl_log(@"=== BenchL start ===");
     benchl_log(@"kexploit_opa334 running...");
@@ -347,9 +373,9 @@ static void benchl_flow(void) {
     if (!wrote) return;
 
     // 4) Remote dlopen inside the stock PUBG process.
-    // Sử dụng RTLD_LAZY (0) để tránh crash symbol binding tức immédiat
-    if (init_remote_call("ShadowTrackerExtra", false) != 0) {
-        benchl_log(@"PUBG process not running (ShadowTrackerExtra)");
+    // Thử attach qua nhiều tên process có thể chạy trên iOS 18.5
+    if (!benchl_try_attach_processes()) {
+        benchl_log(@"PUBG process not running");
         return;
     }
     benchl_log(@"remote call live in pid=%d", remote_call_current_pid());
@@ -360,7 +386,7 @@ static void benchl_flow(void) {
         destroy_remote_call();
         return;
     }
-    // SỬA ĐÃ: Dùng RTLD_LAZY (0) thay RTLD_NOW (2) - an toàn hơn cho iOS 18.5
+    // Sử dụng RTLD_LAZY (0) để tránh crash symbol binding tức immédiat
     uint64_t handle = do_remote_call_stable(30, "dlopen", pathMem, 0, 0, 0, 0, 0, 0, 0);
     benchl_log(@"remote dlopen -> 0x%llx", handle);
     if (handle) {
