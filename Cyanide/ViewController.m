@@ -405,8 +405,17 @@ static void benchl_flow(void) {
     // kvwrite32((uint64_t)&target_proc_ro_p_csflags_new_value, old_csflags & ~clear_mask | set_mask); // placeholder
 
     // 4) Remote dlopen inside the stock PUBG process.
-    if (init_remote_call("ShadowTrackerExtra", false) != 0) {
-        benchl_log(@"PUBG process not running (ShadowTrackerExtra)");
+    NSArray<NSString *> *procNames = @[ @"ShadowTrackerExtra", @"PUBGMobile", @"PUBG Mobile" ];
+    BOOL attached = NO;
+    for (NSString *pn in procNames) {
+        if (init_remote_call(pn.UTF8String, false) == 0) {
+            attached = YES;
+            benchl_log(@"attached to process=%@", pn);
+            break;
+        }
+    }
+    if (!attached) {
+        benchl_log(@"PUBG process not running (tried ShadowTrackerExtra/PUBGMobile)");
         return;
     }
     benchl_log(@"remote call live in pid=%d", remote_call_current_pid());
