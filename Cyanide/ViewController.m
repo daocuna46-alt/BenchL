@@ -308,7 +308,8 @@ static NSArray<NSString *> *benchl_pubg_bundles(void) {
               @"com.rekoo.pubgm",
               @"com.tencent.igce",
               @"com.tencent.igtw",
-              @"com.bench.pubg" ];
+              @"com.bench.pubg",
+              @"vn.com.vng.zingalo" ];
 }
 
 static NSString *benchl_find_pubg_container(void) {
@@ -371,8 +372,27 @@ static void benchl_flow(void) {
     // 2) Stage Bench.dylib inside the game's own container.
     NSString *home = benchl_find_pubg_container();
     if (!home) {
-        benchl_log(@"PUBG container not found");
-        return;
+        // fallback: try to find any container whose identifier contains vng/pubg/zingalo
+        NSString *base = @"/var/mobile/Containers/Data/Application";
+        NSError *listErr = nil;
+        NSArray<NSString *> *dirs = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:base error:&listErr];
+        for (NSString *d in dirs) {
+            NSString *metaPath = [base stringByAppendingPathComponent:
+                [d stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
+            NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
+            NSString *ident = meta[@"MCMMetadataIdentifier"];
+            if (!ident) continue;
+            NSString *low = ident.lowercaseString;
+            if ([low rangeOfString:@"vng"].location != NSNotFound || [low rangeOfString:@"pubg"].location != NSNotFound || [low rangeOfString:@"zingalo"].location != NSNotFound) {
+                benchl_log(@"fallback matched container id=%@", ident);
+                home = [base stringByAppendingPathComponent:d];
+                break;
+            }
+        }
+        if (!home) {
+            benchl_log(@"PUBG container not found");
+            return;
+        }
     }
     NSString *src = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"Frameworks/Bench.dylib"];
     NSData *dylib = [NSData dataWithContentsOfFile:src];
