@@ -192,8 +192,13 @@ uint64_t remote_pac(uint64_t remoteThreadAddr, uint64_t address, uint64_t modifi
     
     uint64_t signedAddress = exc.threadState.__x[16];
     if (signedAddress == 0 || signedAddress == address) {
-        printf("[%s:%d] suspicious signed result thread=0x%llx in=0x%llx out=0x%llx mod=0x%llx\n",
-               __FUNCTION__, __LINE__, remoteThreadAddr, address, signedAddress, modifier);
+        char msg[256];
+        snprintf(msg, sizeof(msg), "remote_pac bad result thread=0x%llx in=0x%llx out=0x%llx mod=0x%llx keyA=0x%llx keyB=0x%llx gadget=0x%llx",
+                 remoteThreadAddr, address, signedAddress, modifier, keyA, keyB, g_RC_gadgetPacia);
+        printf("[%s:%d] %s\n", __FUNCTION__, __LINE__, msg);
+        remote_call_note_last_error(msg);
+        pac_cleanup(pacThread, exceptionPort, stack);
+        return 0;
     }
 
     pac_cleanup(pacThread, exceptionPort, stack);
