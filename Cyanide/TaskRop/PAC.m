@@ -181,8 +181,11 @@ uint64_t remote_pac(uint64_t remoteThreadAddr, uint64_t address, uint64_t modifi
     memset(&exc, 0, sizeof(exc));
 
     if (!wait_exception(exceptionPort, &exc, 1000, false)) {
-        printf("[%s:%d] wait_exception failed (thread=0x%llx addr=0x%llx mod=0x%llx keyA=0x%llx keyB=0x%llx gadget=0x%llx)\n",
-               __FUNCTION__, __LINE__, remoteThreadAddr, address, modifier, keyA, keyB, g_RC_gadgetPacia);
+        char msg[256];
+        snprintf(msg, sizeof(msg), "remote_pac timeout thread=0x%llx addr=0x%llx mod=0x%llx keyA=0x%llx keyB=0x%llx gadget=0x%llx",
+                 remoteThreadAddr, address, modifier, keyA, keyB, g_RC_gadgetPacia);
+        printf("[%s:%d] %s\n", __FUNCTION__, __LINE__, msg);
+        remote_call_note_last_error(msg);
         pac_cleanup(pacThread, exceptionPort, stack);
         return 0;
     }

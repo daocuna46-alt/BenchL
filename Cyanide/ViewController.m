@@ -558,6 +558,7 @@ static int benchl_try_attach_processes(NSString *bundleExecutable) {
             RemoteCallInitFailure failure = remote_call_last_init_failure();
             uint32_t failurePid = remote_call_last_init_failure_pid();
             const char *failureDesc = remote_call_init_failure_description(failure);
+            const char *lastErr = remote_call_last_error();
             uint64_t afterProc = benchl_find_proc_matching(cname);
             uint32_t afterPid = 0;
             if (afterProc && is_kaddr_valid(afterProc + off_proc_p_pid)) {
@@ -567,6 +568,9 @@ static int benchl_try_attach_processes(NSString *bundleExecutable) {
             benchl_log(@"failed to attach to process=%s init_rc=%d failure=%u(%s) failure_pid=%u elapsed=%llums after_proc=0x%llx after_pid=%u",
                        cname, initRc, (unsigned)failure, failureDesc ?: "?", failurePid,
                        (unsigned long long)elapsedMs, (unsigned long long)afterProc, afterPid);
+            if (lastErr && lastErr[0]) {
+                benchl_log(@"attach last_error: %s", lastErr);
+            }
             // A failed init can leave stale local RemoteCall state behind.
             // Drop it before trying the next process name.
             if (remote_call_has_local_state()) {
@@ -594,21 +598,23 @@ static void benchl_flow(void) {
         return;
     }
 
-    // 1) Lift this app's sandbox via kernel rw first (does not touch SpringBoard).
-    //    Fall back to SpringBoard remote-call borrow only if that fails.
-    benchl_log(@"lifting sandbox via patch_sandbox_ext...");
-    int sbx = patch_sandbox_ext();
-    if (sbx != 0 || check_sandbox_var_rw() != 0) {
-        benchl_log(@"patch_sandbox_ext failed (%d), trying SpringBoard borrow...", sbx);
-        if (init_remote_call("SpringBoard", false) == 0) {
-            sbx = escape_sbx_demo2_in_session();
-            benchl_log(@"sandbox_extension -> %d", sbx);
-            destroy_remote_call();
-        } else {
-            benchl_log(@"SpringBoard remote call failed; continuing anyways");
-        }
+    // 1) Lift sandbox. Prefer SpringBoard extension borrow (known safe path on this target).
+    //    Avoid patch_sandbox_ext by default: it mutates sandbox extension structures in-kernel
+    //    and has been observed to leave corrupted state on failure (kernel panic risk).
+    benchl_log(@"lifting sandbox via SpringBoard borrow...");
+    int sbx = -1;
+    if (init_remote_call("SpringBoard", false) == 0) {
+        sbx = escape_sbx_demo2_in_session();
+        benchl_log(@"sandbox_extension -> %d", sbx);
+        destroy_remote_call();
     } else {
-        benchl_log(@"sandbox lifted via patch_sandbox_ext");
+        benchl_log(@"SpringBoard remote call failed; trying patch_sandbox_ext as last resort...");
+        sbx = patch_sandbox_ext();
+        if (sbx != 0 || check_sandbox_var_rw() != 0) {
+            benchl_log(@"patch_sandbox_ext failed (%d); continuing anyways", sbx);
+        } else {
+            benchl_log(@"sandbox lifted via patch_sandbox_ext");
+        }
     }
 
     // 2) Find real PUBG process executable from its bundle Info.plist.

@@ -739,6 +739,30 @@ bool set_exception_port_on_thread(mach_port_t exceptionPort, uint64_t currThread
     return success;
 }
 
+static _Thread_local char g_RC_lastError[512];
+
+void remote_call_note_last_error(const char *msg)
+{
+    if (!msg) {
+        g_RC_lastError[0] = '\0';
+        return;
+    }
+    strlcpy(g_RC_lastError, msg, sizeof(g_RC_lastError));
+}
+
+const char *remote_call_last_error(void)
+{
+    return g_RC_lastError;
+}
+
+static void remote_call_note_last_errorf(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_RC_lastError, sizeof(g_RC_lastError), fmt, ap);
+    va_end(ap);
+}
+
 bool sign_state(uint64_t signingThread, arm_thread_state64_internal *state, uint64_t pc, uint64_t lr)
 {
     reap_dead_port_names_if_needed("sign_state");
@@ -749,31 +773,33 @@ bool sign_state(uint64_t signingThread, arm_thread_state64_internal *state, uint
         uint64_t discPC = ptrauth_blend_discriminator_wrapper(diver, ptrauth_string_discriminator_special("pc"));
         uint64_t discLR = ptrauth_blend_discriminator_wrapper(diver, ptrauth_string_discriminator_special("lr"));
 
+        uint32_t newFlags = state->__flags;
+        uint64_t signedPC = state->__pc;
+        uint64_t signedLR = state->__lr;
+
         if (pc) {
-            uint32_t flags = state->__flags;
-            flags &= ~__DARWIN_ARM_THREAD_STATE64_FLAGS_KERNEL_SIGNED_PC;
-            state->__flags = flags;
-            uint64_t signedPC = remote_pac(signingThread, pc, discPC);
+            newFlags &= ~__DARWIN_ARM_THREAD_STATE64_FLAGS_KERNEL_SIGNED_PC;
+            signedPC = remote_pac(signingThread, pc, discPC);
             if (signedPC == 0) {
-                printf("[%s:%d] remote_pac failed for PC thread=0x%llx pc=0x%llx disc=0x%llx\n",
-                       __FUNCTION__, __LINE__, signingThread, pc, discPC);
+                remote_call_note_last_errorf("remote_pac PC failed thread=0x%llx pc=0x%llx disc=0x%llx diver=0x%llx", signingThread, pc, discPC, diver);
+                printf("[%s:%d] %s\n", __FUNCTION__, __LINE__, g_RC_lastError);
                 return false;
             }
-            state->__pc = signedPC;
         }
         if (lr) {
-            uint32_t flags = state->__flags;
-            flags &= ~(__DARWIN_ARM_THREAD_STATE64_FLAGS_KERNEL_SIGNED_LR |
+            newFlags &= ~(__DARWIN_ARM_THREAD_STATE64_FLAGS_KERNEL_SIGNED_LR |
                        __DARWIN_ARM_THREAD_STATE64_FLAGS_IB_SIGNED_LR);
-            state->__flags = flags;
-            uint64_t signedLR = remote_pac(signingThread, lr, discLR);
+            signedLR = remote_pac(signingThread, lr, discLR);
             if (signedLR == 0) {
-                printf("[%s:%d] remote_pac failed for LR thread=0x%llx lr=0x%llx disc=0x%llx\n",
-                       __FUNCTION__, __LINE__, signingThread, lr, discLR);
+                remote_call_note_last_errorf("remote_pac LR failed thread=0x%llx lr=0x%llx disc=0x%llx diver=0x%llx", signingThread, lr, discLR, diver);
+                printf("[%s:%d] %s\n", __FUNCTION__, __LINE__, g_RC_lastError);
                 return false;
             }
-            state->__lr = signedLR;
         }
+
+        state->__flags = newFlags;
+        if (pc) state->__pc = signedPC;
+        if (lr) state->__lr = signedLR;
         return true;
     }
 
@@ -989,13 +1015,16 @@ bool restore_trojan_thread(arm_thread_state64_internal *state)
         return false;
     }
 
-    state->__flags = exc.threadState.__flags;
-    if (!sign_state(g_RC_trojanThreadAddr, state, state->__pc, state->__lr)) {
+    arm_thread_state64_internal restoreState = *state;
+    restoreState.__flags = exc.threadState.__flags;
+    if (!sign_state(g_RC_trojanThreadAddr, &restoreState, restoreState.__pc, restoreState.__lr)) {
         printf("[%s:%d] sign_state failed while restoring original thread\n", __FUNCTION__, __LINE__);
-        reply_with_state(&exc, &exc.threadState);
+        // Best-effort: reply with original saved state (unsigned) rather than trap state.
+        reply_with_state(&exc, state);
         return false;
     }
-    reply_with_state(&exc, state);
+    reply_with_state(&exc, &restoreState);
+    *state = restoreState;
     return true;
 }
 

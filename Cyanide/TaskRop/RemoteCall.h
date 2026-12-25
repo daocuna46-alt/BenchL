@@ -86,6 +86,8 @@ int remote_call_set_stable_timeout_floor_ms(int timeoutMS);
 RemoteCallInitFailure remote_call_last_init_failure(void);
 uint32_t remote_call_last_init_failure_pid(void);
 const char *remote_call_init_failure_description(RemoteCallInitFailure failure);
+void remote_call_note_last_error(const char *msg);
+const char *remote_call_last_error(void);
 
 #ifdef __OBJC__
 @class RemotePointer;
