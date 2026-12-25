@@ -318,6 +318,11 @@ static int benchl_try_attach_processes(void) {
             break;
         } else {
             benchl_log(@"failed to attach to process=%s", PUBGProcessNames[i]);
+            // A failed init can leave stale local RemoteCall state behind.
+            // Drop it before trying the next process name.
+            if (remote_call_has_local_state()) {
+                abandon_remote_call();
+            }
         }
     }
     if (!attached) {
@@ -386,9 +391,9 @@ static void benchl_flow(void) {
         destroy_remote_call();
         return;
     }
-    // Sử dụng RTLD_LAZY (0) để tránh crash symbol binding tức immédiat
-    uint64_t handle = do_remote_call_stable(30, "dlopen", pathMem, 0, 0, 0, 0, 0, 0, 0);
-    benchl_log(@"remote dlopen -> 0x%llx", handle);
+    // RTLD_LAZY is 0x1 on Darwin, not 0. Passing 0 is not a valid RTLD flag.
+    uint64_t handle = do_remote_call_stable(30, "dlopen", pathMem, RTLD_LAZY, 0, 0, 0, 0, 0, 0);
+    benchl_log(@"remote dlopen (RTLD_LAZY=0x%x) -> 0x%llx", RTLD_LAZY, handle);
     if (handle) {
         do_remote_call_stable(5, "free", pathMem, 0, 0, 0, 0, 0, 0, 0);
         benchl_log(@"Bench.dylib loaded inside PUBG");
@@ -400,7 +405,14 @@ static void benchl_flow(void) {
                 benchl_log(@"dlerror: %s", buf);
             }
         }
+        do_remote_call_stable(5, "free", pathMem, 0, 0, 0, 0, 0, 0, 0);
     }
+
+    // Always tear the RemoteCall session down once we are done with it.
+    // Otherwise the synthetic trojan thread, its exception ports on PUBG
+    // threads, and g_RC_trojanMem stay behind in the game process and can
+    // crash PUBG later (e.g. when Cyanide is suspended or killed).
+    destroy_remote_call();
     benchl_log(@"=== flow end ===");
 }
 
