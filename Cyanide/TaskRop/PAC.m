@@ -99,7 +99,7 @@ uint64_t remote_pac(uint64_t remoteThreadAddr, uint64_t address, uint64_t modifi
         uint64_t gadgetAddr = find_pacia_gadget();
         if(gadgetAddr == 0) {
             printf("[%s:%d] find_pacia_gadget failed\n", __FUNCTION__, __LINE__);
-            return -1;
+            return 0;
         }
         g_RC_gadgetPacia = gadgetAddr;
     }
@@ -108,12 +108,16 @@ uint64_t remote_pac(uint64_t remoteThreadAddr, uint64_t address, uint64_t modifi
     
     uint64_t keyA = thread_get_rop_pid(remoteThreadAddr);
     uint64_t keyB = thread_get_jop_pid(remoteThreadAddr);
+    if (keyA == 0 && keyB == 0) {
+        printf("[%s:%d] warning: remote thread PAC keys are zero thread=0x%llx\n",
+               __FUNCTION__, __LINE__, remoteThreadAddr);
+    }
     
     mach_port_t pacThread = MACH_PORT_NULL;
     kern_return_t kr = thread_create(mach_task_self_, &pacThread);
     if(kr != KERN_SUCCESS) {
         printf("[%s:%d] thread_create failed, kr = %s (0x%x)\n", __FUNCTION__, __LINE__, mach_error_string(kr), kr);
-        return -1;
+        return 0;
     }
     
     void* stack = malloc(0x4000);
@@ -176,13 +180,18 @@ uint64_t remote_pac(uint64_t remoteThreadAddr, uint64_t address, uint64_t modifi
     ExceptionMessage exc;
     memset(&exc, 0, sizeof(exc));
 
-    if (!wait_exception(exceptionPort, &exc, 100, false)) {
-        printf("[%s:%d] wait_exception failed\n", __FUNCTION__, __LINE__);
+    if (!wait_exception(exceptionPort, &exc, 1000, false)) {
+        printf("[%s:%d] wait_exception failed (thread=0x%llx addr=0x%llx mod=0x%llx keyA=0x%llx keyB=0x%llx gadget=0x%llx)\n",
+               __FUNCTION__, __LINE__, remoteThreadAddr, address, modifier, keyA, keyB, g_RC_gadgetPacia);
         pac_cleanup(pacThread, exceptionPort, stack);
         return 0;
     }
     
     uint64_t signedAddress = exc.threadState.__x[16];
+    if (signedAddress == 0 || signedAddress == address) {
+        printf("[%s:%d] suspicious signed result thread=0x%llx in=0x%llx out=0x%llx mod=0x%llx\n",
+               __FUNCTION__, __LINE__, remoteThreadAddr, address, signedAddress, modifier);
+    }
 
     pac_cleanup(pacThread, exceptionPort, stack);
     

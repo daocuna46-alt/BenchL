@@ -739,7 +739,7 @@ bool set_exception_port_on_thread(mach_port_t exceptionPort, uint64_t currThread
     return success;
 }
 
-void sign_state(uint64_t signingThread, arm_thread_state64_internal *state, uint64_t pc, uint64_t lr)
+bool sign_state(uint64_t signingThread, arm_thread_state64_internal *state, uint64_t pc, uint64_t lr)
 {
     reap_dead_port_names_if_needed("sign_state");
 
@@ -753,22 +753,33 @@ void sign_state(uint64_t signingThread, arm_thread_state64_internal *state, uint
             uint32_t flags = state->__flags;
             flags &= ~__DARWIN_ARM_THREAD_STATE64_FLAGS_KERNEL_SIGNED_PC;
             state->__flags = flags;
-            state->__pc = remote_pac(signingThread, pc, discPC);
+            uint64_t signedPC = remote_pac(signingThread, pc, discPC);
+            if (signedPC == 0) {
+                printf("[%s:%d] remote_pac failed for PC thread=0x%llx pc=0x%llx disc=0x%llx\n",
+                       __FUNCTION__, __LINE__, signingThread, pc, discPC);
+                return false;
+            }
+            state->__pc = signedPC;
         }
         if (lr) {
             uint32_t flags = state->__flags;
             flags &= ~(__DARWIN_ARM_THREAD_STATE64_FLAGS_KERNEL_SIGNED_LR |
                        __DARWIN_ARM_THREAD_STATE64_FLAGS_IB_SIGNED_LR);
             state->__flags = flags;
-            state->__lr = remote_pac(signingThread, lr, discLR);
+            uint64_t signedLR = remote_pac(signingThread, lr, discLR);
+            if (signedLR == 0) {
+                printf("[%s:%d] remote_pac failed for LR thread=0x%llx lr=0x%llx disc=0x%llx\n",
+                       __FUNCTION__, __LINE__, signingThread, lr, discLR);
+                return false;
+            }
+            state->__lr = signedLR;
         }
-        return;
+        return true;
     }
 
-    if(!gIsPACSupported) {
-        if (pc) state->__pc = pc;
-        if (lr) state->__lr = lr;
-    }
+    if (pc) state->__pc = pc;
+    if (lr) state->__lr = lr;
+    return true;
 }
 
 bool remote_call_current_success(void)
@@ -827,7 +838,12 @@ uint64_t do_remote_call_temp_internal(int timeout, const char *name,
     exc.threadState.__x[5] = x5;
     exc.threadState.__x[6] = x6;
     exc.threadState.__x[7] = x7;
-    sign_state(g_RC_trojanThreadAddr, &exc.threadState, pcAddr, FAKE_LR_TROJAN_CREATOR);
+    if (!sign_state(g_RC_trojanThreadAddr, &exc.threadState, pcAddr, FAKE_LR_TROJAN_CREATOR)) {
+        printf("[%s:%d] sign_state failed for %s (first reply)\n", __FUNCTION__, __LINE__, name ?: "?");
+        g_RC_success = false;
+        reply_with_state(&exc, &exc.threadState);
+        return 0;
+    }
     reply_with_state(&exc, &exc.threadState);
 
     if (timeout < 0) {
@@ -936,7 +952,12 @@ uint64_t do_remote_call_stable_addr_internal(int timeout, uint64_t pcAddr, const
     exc.threadState.__x[5] = x5;
     exc.threadState.__x[6] = x6;
     exc.threadState.__x[7] = x7;
-    sign_state(g_RC_trojanThreadAddr, &exc.threadState, pcAddr, FAKE_LR_TROJAN);
+    if (!sign_state(g_RC_trojanThreadAddr, &exc.threadState, pcAddr, FAKE_LR_TROJAN)) {
+        printf("[%s:%d] sign_state failed for %s (stable first reply)\n", __FUNCTION__, __LINE__, name ?: "?");
+        g_RC_success = false;
+        reply_with_state(&exc, &exc.threadState);
+        return 0;
+    }
     reply_with_state(&exc, &exc.threadState);
 
     if (timeout < 0) {
@@ -969,7 +990,11 @@ bool restore_trojan_thread(arm_thread_state64_internal *state)
     }
 
     state->__flags = exc.threadState.__flags;
-    sign_state(g_RC_trojanThreadAddr, state, state->__pc, state->__lr);
+    if (!sign_state(g_RC_trojanThreadAddr, state, state->__pc, state->__lr)) {
+        printf("[%s:%d] sign_state failed while restoring original thread\n", __FUNCTION__, __LINE__);
+        reply_with_state(&exc, &exc.threadState);
+        return false;
+    }
     reply_with_state(&exc, state);
     return true;
 }
@@ -1662,7 +1687,16 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
         g_RC_trojanThreadAddr = firstThread;
 
     arm_thread_state64_internal newState = exc.threadState;
-    sign_state(g_RC_trojanThreadAddr, &newState, FAKE_PC_TROJAN_CREATOR, FAKE_LR_TROJAN_CREATOR);
+    if (!sign_state(g_RC_trojanThreadAddr, &newState, FAKE_PC_TROJAN_CREATOR, FAKE_LR_TROJAN_CREATOR)) {
+        printf("[%s:%d] sign_state failed for initial hijack reply\n", __FUNCTION__, __LINE__);
+        reply_with_state(&exc, &exc.threadState);
+        for (NSNumber *thread in g_RC_threadList) {
+            clear_guard_exception(thread.unsignedLongLongValue);
+        }
+        remote_call_note_init_failure(RemoteCallInitFailureOther, targetPid);
+        abandon_remote_call();
+        return -1;
+    }
     reply_with_state(&exc, &newState);
 
     if (g_RC_originalThreadOnly) {
