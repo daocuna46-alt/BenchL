@@ -1511,7 +1511,13 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
 
     g_RC_threadList = [NSMutableArray new];
 
-    int targetInjectedThreadCount = 2;
+    int targetInjectedThreadCount = 1;
+    const char *injectCountEnv = getenv("RC_INJECT_THREAD_COUNT");
+    if (injectCountEnv && injectCountEnv[0]) {
+        int requested = atoi(injectCountEnv);
+        if (requested >= 1 && requested <= 2)
+            targetInjectedThreadCount = requested;
+    }
     RC_DEBUG("[%s:%d] Target injected threads: %d\n",
              __FUNCTION__, __LINE__, targetInjectedThreadCount);
 
@@ -1675,6 +1681,9 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
         printf("[%s:%d] bootstrap getpid failed before synthetic thread creation\n",
                __FUNCTION__, __LINE__);
         remote_call_note_init_failure(RemoteCallInitFailureOther, targetPid);
+        if (g_RC_success && MACH_PORT_VALID(g_RC_firstExceptionPort)) {
+            restore_trojan_thread(&g_RC_originalState);
+        }
         abandon_remote_call();
         return -1;
     }
@@ -1684,6 +1693,9 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
         printf("[%s:%d] pthread_create_suspended_np remote call failed result=%llu\n",
                __FUNCTION__, __LINE__, createResult);
         remote_call_note_init_failure(RemoteCallInitFailureOther, targetPid);
+        if (g_RC_success && MACH_PORT_VALID(g_RC_firstExceptionPort)) {
+            restore_trojan_thread(&g_RC_originalState);
+        }
         abandon_remote_call();
         return -1;
     }
@@ -1695,6 +1707,9 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
         printf("[%s:%d] pthread_create_suspended_np did not write a pthread pointer\n",
                __FUNCTION__, __LINE__);
         remote_call_note_init_failure(RemoteCallInitFailureOther, targetPid);
+        if (g_RC_success && MACH_PORT_VALID(g_RC_firstExceptionPort)) {
+            restore_trojan_thread(&g_RC_originalState);
+        }
         abandon_remote_call();
         return -1;
     }
@@ -1704,6 +1719,9 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
         printf("[%s:%d] pthread_mach_thread_np remote call failed\n",
                __FUNCTION__, __LINE__);
         remote_call_note_init_failure(RemoteCallInitFailureOther, targetPid);
+        if (g_RC_success && MACH_PORT_VALID(g_RC_firstExceptionPort)) {
+            restore_trojan_thread(&g_RC_originalState);
+        }
         abandon_remote_call();
         return -1;
     }
@@ -1712,6 +1730,9 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
         printf("[%s:%d] failed to resolve synthetic thread kobject port=0x%llx addr=%#llx\n",
                __FUNCTION__, __LINE__, callThreadPort, g_RC_callThreadAddr);
         remote_call_note_init_failure(RemoteCallInitFailureOther, targetPid);
+        if (g_RC_success && MACH_PORT_VALID(g_RC_firstExceptionPort)) {
+            restore_trojan_thread(&g_RC_originalState);
+        }
         abandon_remote_call();
         return -1;
     }
@@ -1729,6 +1750,10 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
         if (!set_exception_port_on_thread(secondExceptionPort, g_RC_callThreadAddr, useMigFilterBypass)) {
             if(useMigFilterBypass)
                 mig_bypass_pause();
+            remote_call_note_init_failure(RemoteCallInitFailureOther, targetPid);
+            if (g_RC_success && MACH_PORT_VALID(g_RC_firstExceptionPort)) {
+                restore_trojan_thread(&g_RC_originalState);
+            }
             destroy_remote_call();
             return -1;
         }

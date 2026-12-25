@@ -26,10 +26,24 @@
 
 #import <sys/mount.h>
 #import <sys/stat.h>
+#import <sys/sysctl.h>
+#import <sys/utsname.h>
 #import <copyfile.h>
 #import <dlfcn.h>
 #import <string.h>
 #import <strings.h>
+#import <mach/mach_time.h>
+
+extern bool gIsPACSupported;
+extern bool gIsA18Above;
+extern uint32_t off_task_task_exc_guard;
+extern uint32_t off_thread_t_tro;
+extern uint32_t off_thread_ast;
+extern uint32_t off_thread_machine_jop_pid;
+extern uint32_t off_thread_machine_rop_pid;
+extern uint32_t off_thread_mach_exc_info_code;
+extern uint32_t off_thread_mach_exc_info_os_reason;
+extern uint32_t off_thread_mach_exc_info_exception_type;
 
 static uint64_t remote_alloc_str(const char *str)
 {
@@ -272,6 +286,61 @@ static void benchl_log(NSString *fmt, ...) {
     });
 }
 
+static NSString *benchl_sysctl_string(const char *name) {
+    size_t size = 0;
+    if (sysctlbyname(name, NULL, &size, NULL, 0) != 0 || size == 0 || size > 1024) {
+        return @"?";
+    }
+    char *buf = calloc(1, size + 1);
+    if (!buf) return @"?";
+    if (sysctlbyname(name, buf, &size, NULL, 0) != 0) {
+        free(buf);
+        return @"?";
+    }
+    buf[size] = '\0';
+    NSString *value = [NSString stringWithUTF8String:buf] ?: @"?";
+    free(buf);
+    return value;
+}
+
+static uint64_t benchl_sysctl_u64(const char *name) {
+    uint64_t value = 0;
+    size_t size = sizeof(value);
+    if (sysctlbyname(name, &value, &size, NULL, 0) != 0) {
+        return 0;
+    }
+    return value;
+}
+
+static NSString *benchl_sha256(NSData *data) {
+    if (data.length == 0) return @"-";
+    // FNV-1a 64-bit fallback fingerprint (no CommonCrypto dependency surprises in this target).
+    uint64_t hash = 1469598103934665603ULL;
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    for (NSUInteger i = 0; i < data.length; i++) {
+        hash ^= bytes[i];
+        hash *= 1099511628211ULL;
+    }
+    return [NSString stringWithFormat:@"fnv1a64:%016llx", hash];
+}
+
+static void benchl_log_device_info(void) {
+    struct utsname uts;
+    memset(&uts, 0, sizeof(uts));
+    uname(&uts);
+    NSString *machine = benchl_sysctl_string("hw.machine");
+    uint64_t cpuFamily = benchl_sysctl_u64("hw.cpufamily");
+    NSString *os = [[NSProcessInfo processInfo] operatingSystemVersionString] ?: @"?";
+    benchl_log(@"device uts=%s machine=%@ cpu_family=0x%llx os=%@ PAC=%d A18+=%d",
+               uts.machine, machine, (unsigned long long)cpuFamily, os,
+               gIsPACSupported ? 1 : 0, gIsA18Above ? 1 : 0);
+    benchl_log(@"offsets exc_guard=0x%x tro=0x%x ast=0x%x rop=0x%x jop=0x%x mach_exc(code/os/type)=0x%x/0x%x/0x%x",
+               off_task_task_exc_guard, off_thread_t_tro, off_thread_ast,
+               off_thread_machine_rop_pid, off_thread_machine_jop_pid,
+               off_thread_mach_exc_info_code, off_thread_mach_exc_info_os_reason,
+               off_thread_mach_exc_info_exception_type);
+}
+
 // Chỉ chứa các bundle ID PUBG thực sự cần thiết
 static NSArray<NSString *> *benchl_pubg_bundles(void) {
     // Uu tien PUBG Mobile VN ban App Store hien tai (vn.vng.pubgmobile),
@@ -465,20 +534,44 @@ static int benchl_try_attach_processes(NSString *bundleExecutable) {
             continue;
         }
         uint32_t pid = kread32(proc + off_proc_p_pid);
-        benchl_log(@"found process=%s pid=%u", cname, pid);
+        uint64_t task = proc_task(proc);
+        uint32_t excGuard = 0;
+        if (is_kaddr_valid(task) && off_task_task_exc_guard) {
+            excGuard = kread32(task + off_task_task_exc_guard);
+        }
+        benchl_log(@"found process=%s pid=%u proc=0x%llx task=0x%llx exc_guard=0x%x",
+                   cname, pid, (unsigned long long)proc, (unsigned long long)task, excGuard);
         g_RC_targetProcOverride = proc;
-        if (init_remote_call(cname, false) == 0) {
+        uint64_t startNs = mach_absolute_time();
+        int initRc = init_remote_call(cname, false);
+        uint64_t endNs = mach_absolute_time();
+        static mach_timebase_info_data_t tb;
+        if (tb.denom == 0) mach_timebase_info(&tb);
+        uint64_t elapsedMs = ((endNs - startNs) * tb.numer / tb.denom) / 1000000ULL;
+        if (initRc == 0) {
             g_RC_targetProcOverride = 0;
-            benchl_log(@"attached to process=%s, pid=%d", cname, remote_call_current_pid());
+            benchl_log(@"attached to process=%s, pid=%d (init=%llums)",
+                       cname, remote_call_current_pid(), (unsigned long long)elapsedMs);
             attached = 1;
             break;
         } else {
+            RemoteCallInitFailure failure = remote_call_last_init_failure();
+            uint32_t failurePid = remote_call_last_init_failure_pid();
+            const char *failureDesc = remote_call_init_failure_description(failure);
+            uint64_t afterProc = benchl_find_proc_matching(cname);
+            uint32_t afterPid = 0;
+            if (afterProc && is_kaddr_valid(afterProc + off_proc_p_pid)) {
+                afterPid = kread32(afterProc + off_proc_p_pid);
+            }
             g_RC_targetProcOverride = 0;
-            benchl_log(@"failed to attach to process=%s", cname);
+            benchl_log(@"failed to attach to process=%s init_rc=%d failure=%u(%s) failure_pid=%u elapsed=%llums after_proc=0x%llx after_pid=%u",
+                       cname, initRc, (unsigned)failure, failureDesc ?: "?", failurePid,
+                       (unsigned long long)elapsedMs, (unsigned long long)afterProc, afterPid);
             // A failed init can leave stale local RemoteCall state behind.
             // Drop it before trying the next process name.
             if (remote_call_has_local_state()) {
                 abandon_remote_call();
+                benchl_log(@"abandoned stale local RemoteCall state after failed attach");
             }
         }
     }
@@ -491,9 +584,11 @@ static int benchl_try_attach_processes(NSString *bundleExecutable) {
 
 static void benchl_flow(void) {
     benchl_log(@"=== BenchL start ===");
+    benchl_log_device_info();
     benchl_log(@"kexploit_opa334 running...");
     int kres = kexploit_opa334();
     benchl_log(@"kexploit_opa334 -> %d", kres);
+    benchl_log_device_info();
     if (kres != 0) {
         benchl_log(@"kexploit failed; abort");
         return;
@@ -548,6 +643,7 @@ static void benchl_flow(void) {
         benchl_log(@"missing Bench.dylib in bundle (%@)", src);
         return;
     }
+    benchl_log(@"local dylib path=%@ bytes=%lu hash=%@", src, (unsigned long)dylib.length, benchl_sha256(dylib));
     NSString *stageDir = [home stringByAppendingPathComponent:@"Documents/.benchl"];
     NSError *err = nil;
     [[NSFileManager defaultManager] createDirectoryAtPath:stageDir
@@ -557,9 +653,22 @@ static void benchl_flow(void) {
     NSString *dst = [stageDir stringByAppendingPathComponent:@"Bench.dylib"];
     err = nil;
     BOOL wrote = [dylib writeToFile:dst options:NSDataWritingAtomic error:&err];
-    benchl_log(@"stage dylib (%lu bytes) -> %@ (%@)", (unsigned long)dylib.length,
-               wrote ? @"ok" : @"FAIL", err ? err.localizedDescription : @"-");
+    benchl_log(@"stage dylib (%lu bytes) -> %@ path=%@ err=%@ hash=%@",
+               (unsigned long)dylib.length,
+               wrote ? @"ok" : @"FAIL",
+               dst,
+               err ? err.localizedDescription : @"-",
+               benchl_sha256(dylib));
     if (!wrote) return;
+    NSDictionary<NSFileAttributeKey, id> *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:dst error:nil];
+    NSNumber *diskSize = attrs[NSFileSize];
+    if (diskSize) {
+        NSData *diskData = [NSData dataWithContentsOfFile:dst];
+        benchl_log(@"staged on-disk bytes=%llu hash=%@ readable=%@",
+                   (unsigned long long)diskSize.unsignedLongLongValue,
+                   benchl_sha256(diskData),
+                   diskData ? @"yes" : @"no");
+    }
 
     // 4) Remote dlopen inside the stock PUBG process.
     // Thử attach qua nhiều tên process có thể chạy trên iOS 18.5

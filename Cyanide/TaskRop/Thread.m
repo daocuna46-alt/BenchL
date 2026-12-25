@@ -49,10 +49,9 @@ void clear_guard_exception(uint64_t thread)
         printf("[%s:%d] invalid tro, still clearing to avoid crash\n", __FUNCTION__, __LINE__);
 
     uint32_t ast = kread32(thread + off_thread_ast);
-    ast &= ~AST_GUARD | 0x80000000;
+    ast &= ~(uint32_t)AST_GUARD;
     kwrite32(thread + off_thread_ast, ast);
     
-       
     if(SYSTEM_VERSION_GREATER_THAN_OR_EQUAL_TO(@"18.4")) {
         if(kread32(thread + off_thread_mach_exc_info_os_reason) == OS_REASON_GUARD && kread32(thread + off_thread_mach_exc_info_exception_type) == 0) {
             kwrite32(thread + off_thread_mach_exc_info_os_reason, 0);
