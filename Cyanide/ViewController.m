@@ -280,23 +280,37 @@ static NSArray<NSString *> *benchl_pubg_bundles(void) {
 }
 
 // Tìm container đơn giản: chỉ check ID đã biết, không enumerate hết 259 cái
-static NSString *benchl_find_pubg_container(void) {
+static uint64_t benchl_find_proc_matching(const char *name);
+
+static NSString *benchl_find_pubg_container(NSString *preferredBundleId) {
     NSString *base = @"/var/mobile/Containers/Data/Application";
     NSArray<NSString *> *wanted = benchl_pubg_bundles();
     NSError *listErr = nil;
     NSArray<NSString *> *dirs = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:base error:&listErr];
     benchl_log(@"containers listed=%lu", (unsigned long)dirs.count);
+    NSString *fallbackPath = nil;
+    NSString *fallbackId = nil;
     for (NSString *d in dirs) {
         NSString *metaPath = [base stringByAppendingPathComponent:
             [d stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
         NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
         NSString *ident = meta[@"MCMMetadataIdentifier"];
         if (!ident) continue;
-        // Chỉ match exact ID quen biết
         if ([wanted containsObject:ident]) {
-            benchl_log(@"matched container id=%@", ident);
-            return [base stringByAppendingPathComponent:d];
+            NSString *path = [base stringByAppendingPathComponent:d];
+            if (preferredBundleId && [ident isEqualToString:preferredBundleId]) {
+                benchl_log(@"matched container id=%@ (preferred)", ident);
+                return path;
+            }
+            if (!fallbackPath) {
+                fallbackPath = path;
+                fallbackId = ident;
+            }
         }
+    }
+    if (fallbackPath) {
+        benchl_log(@"matched container id=%@ (fallback)", fallbackId);
+        return fallbackPath;
     }
     benchl_log(@"no PUBG container matched");
     return nil;
@@ -304,10 +318,12 @@ static NSString *benchl_find_pubg_container(void) {
 
 // Tim executable thuc te cua PUBG tu Info.plist trong Bundle container.
 // Ten process tren iOS co the khac bundle id / ten hien thi.
-static NSString *benchl_find_pubg_bundle_executable(void) {
+static NSString *benchl_find_pubg_bundle_executable(NSString **outBundleId) {
     NSString *base = @"/var/containers/Bundle/Application";
     NSArray<NSString *> *wanted = benchl_pubg_bundles();
     NSArray<NSString *> *dirs = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:base error:nil];
+    NSString *firstExecutable = nil;
+    NSString *firstBundleId = nil;
     for (NSString *d in dirs) {
         NSString *dirPath = [base stringByAppendingPathComponent:d];
         NSArray<NSString *> *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dirPath error:nil];
@@ -318,12 +334,27 @@ static NSString *benchl_find_pubg_bundle_executable(void) {
             NSString *bid = info[@"CFBundleIdentifier"];
             if (![bid isKindOfClass:[NSString class]] || ![wanted containsObject:bid]) continue;
             id exeObj = info[@"CFBundleExecutable"];
-            if ([exeObj isKindOfClass:[NSString class]] && [(NSString *)exeObj length] > 0) {
-                benchl_log(@"bundle %@ -> executable=%@", bid, exeObj);
-                return (NSString *)exeObj;
+            if (![exeObj isKindOfClass:[NSString class]] || [(NSString *)exeObj length] == 0) {
+                benchl_log(@"bundle %@ has no CFBundleExecutable", bid);
+                continue;
             }
-            benchl_log(@"bundle %@ has no CFBundleExecutable", bid);
+            NSString *exe = (NSString *)exeObj;
+            benchl_log(@"bundle %@ -> executable=%@", bid, exe);
+            if (benchl_find_proc_matching(exe.UTF8String)) {
+                benchl_log(@"selected running PUBG bundle id=%@ executable=%@", bid, exe);
+                if (outBundleId) *outBundleId = bid;
+                return exe;
+            }
+            if (!firstExecutable) {
+                firstExecutable = exe;
+                firstBundleId = bid;
+            }
         }
+    }
+    if (firstExecutable) {
+        benchl_log(@"selected installed PUBG bundle id=%@ executable=%@", firstBundleId, firstExecutable);
+        if (outBundleId) *outBundleId = firstBundleId;
+        return firstExecutable;
     }
     return nil;
 }
@@ -468,7 +499,12 @@ static void benchl_flow(void) {
     }
 
     // 2) Find real PUBG process executable from its bundle Info.plist.
-    NSString *pubgExecutable = benchl_find_pubg_bundle_executable();
+    //    Prefer the installed bundle whose process is currently running.
+    NSString *pubgBundleId = nil;
+    NSString *pubgExecutable = benchl_find_pubg_bundle_executable(&pubgBundleId);
+    if (pubgBundleId.length > 0) {
+        benchl_log(@"PUBG bundle id=%@", pubgBundleId);
+    }
     if (pubgExecutable.length > 0) {
         uint64_t beforeProc = benchl_find_proc_matching(pubgExecutable.UTF8String);
         if (beforeProc) {
@@ -483,7 +519,7 @@ static void benchl_flow(void) {
     }
 
     // 3) Stage Bench.dylib inside the game's own container.
-    NSString *home = benchl_find_pubg_container();
+    NSString *home = benchl_find_pubg_container(pubgBundleId);
     if (!home) {
         benchl_log(@"PUBG container not found");
         return;
