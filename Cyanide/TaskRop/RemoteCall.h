@@ -42,6 +42,11 @@ typedef enum {
     RemoteCallInitFailureLocalThread,
     RemoteCallInitFailureNoTargetThreads,
     RemoteCallInitFailureFirstExceptionTimeout,
+    RemoteCallInitFailureBootstrapGetPid,
+    RemoteCallInitFailureBootstrapPthreadCreate,
+    RemoteCallInitFailureBootstrapPthreadPort,
+    RemoteCallInitFailureBootstrapThreadKobject,
+    RemoteCallInitFailureSecondExceptionPort,
     RemoteCallInitFailureOther,
 } RemoteCallInitFailure;
 
