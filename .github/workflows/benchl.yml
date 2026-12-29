@@ -7,6 +7,7 @@ on:
     paths:
       - "Cyanide/**"
       - "bench/**"
+      - "tweak/**"
       - "scripts/**"
       - ".github/workflows/benchl.yml"
       - "Cyanide.xcodeproj/**"
@@ -16,6 +17,19 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+
+      - uses: waruhachi/theos-action@v2.4.6
+
+      - name: build Bench tweak
+        run: |
+          set -euo pipefail
+          make -C tweak clean
+          make -C tweak FINALPACKAGE=1
+          DYLIB=$(find tweak/.theos -name 'Bench.dylib' | head -n1)
+          test -n "$DYLIB"
+          cp "$DYLIB" bench/Bench.dylib
+          lipo -info bench/Bench.dylib
+          file bench/Bench.dylib
 
       - name: build app
         run: |
