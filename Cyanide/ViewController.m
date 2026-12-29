@@ -321,7 +321,7 @@ static NSString *PUBGProcessNames[] = {
 static int benchl_try_attach_processes(void) {
     int attached = 0;
     for (int i = 0; i < 4; i++) {
-        if (init_remote_call(PUBGProcessNames[i], false) == 0) {
+        if (init_remote_call(PUBGProcessNames[i].UTF8String, false) == 0) {
             benchl_log(@"attached to process=%@, pid=%d", PUBGProcessNames[i], remote_call_current_pid());
             attached = 1;
             break;
