@@ -23,36 +23,73 @@
 
 bool inject_guard_exception(uint64_t thread, uint64_t code)
 {
-    if (!thread_get_t_tro(thread))
+    if (!is_kaddr_valid(thread) || !is_kaddr_valid(thread_get_t_tro(thread)))
     {
-        printf("[%s:%d] got invalid tro of thread, not injecting exception since thread is dead", __FUNCTION__, __LINE__);
+        printf("[%s:%d] got invalid thread/tro, not injecting exception since thread is dead\n", __FUNCTION__, __LINE__);
         return false;
     }
-    
+
+    // Snapshot, write, then verify every field. On any mismatch restore the
+    // pre-write values so a freed/reused thread slot can never stay half-armed.
     if(SYSTEM_VERSION_GREATER_THAN_OR_EQUAL_TO(@"18.4")) {
+        uint32_t oldReason = kread32(thread + off_thread_mach_exc_info_os_reason);
+        uint32_t oldType   = kread32(thread + off_thread_mach_exc_info_exception_type);
+        uint64_t oldCode   = kread64(thread + off_thread_mach_exc_info_code);
+        uint32_t oldAst    = kread32(thread + off_thread_ast);
+
         kwrite32(thread + off_thread_mach_exc_info_os_reason, OS_REASON_GUARD);
         kwrite32(thread + off_thread_mach_exc_info_exception_type, 0);
         kwrite64(thread + off_thread_mach_exc_info_code, code);
+        kwrite32(thread + off_thread_ast, oldAst | AST_GUARD);
+
+        if (kread32(thread + off_thread_mach_exc_info_os_reason) != OS_REASON_GUARD ||
+            kread32(thread + off_thread_mach_exc_info_exception_type) != 0 ||
+            kread64(thread + off_thread_mach_exc_info_code) != code ||
+            !(kread32(thread + off_thread_ast) & AST_GUARD)) {
+            printf("[%s:%d] PARTIAL-WRITE ROLLBACK on thread %#llx — verify failed\n",
+                   __FUNCTION__, __LINE__, thread);
+            kwrite32(thread + off_thread_mach_exc_info_os_reason, oldReason);
+            kwrite32(thread + off_thread_mach_exc_info_exception_type, oldType);
+            kwrite64(thread + off_thread_mach_exc_info_code, oldCode);
+            kwrite32(thread + off_thread_ast, oldAst);
+            return false;
+        }
     } else {
+        uint64_t oldCode = kread64(thread + off_thread_guard_exc_info_code);
+        uint32_t oldAst  = kread32(thread + off_thread_ast);
+
         kwrite64(thread + off_thread_guard_exc_info_code, code);
+        kwrite32(thread + off_thread_ast, oldAst | AST_GUARD);
+
+        if (kread64(thread + off_thread_guard_exc_info_code) != code ||
+            !(kread32(thread + off_thread_ast) & AST_GUARD)) {
+            printf("[%s:%d] PARTIAL-WRITE ROLLBACK on thread %#llx — verify failed\n",
+                   __FUNCTION__, __LINE__, thread);
+            kwrite64(thread + off_thread_guard_exc_info_code, oldCode);
+            kwrite32(thread + off_thread_ast, oldAst);
+            return false;
+        }
     }
-    
-    uint32_t ast = kread32(thread + off_thread_ast);
-    ast |= AST_GUARD;
-    kwrite32(thread + off_thread_ast, ast);
     return true;
 }
 
 void clear_guard_exception(uint64_t thread)
 {
-    if (!thread_get_t_tro(thread))
-        printf("[%s:%d] invalid tro, still clearing to avoid crash\n", __FUNCTION__, __LINE__);
+    if (!is_kaddr_valid(thread) || !is_kaddr_valid(thread_get_t_tro(thread))) {
+        printf("[%s:%d] invalid thread/tro, skipping clear\n", __FUNCTION__, __LINE__);
+        return;
+    }
 
     uint32_t ast = kread32(thread + off_thread_ast);
-    ast &= ~AST_GUARD | 0x80000000;
-    kwrite32(thread + off_thread_ast, ast);
-    
-       
+    if (!(ast & AST_GUARD)) {
+        // Not ours (already cleared, consumed, or slot reused): do not touch it.
+        return;
+    }
+    kwrite32(thread + off_thread_ast, ast & ~(uint32_t)AST_GUARD);
+    if (kread32(thread + off_thread_ast) & AST_GUARD) {
+        printf("[%s:%d] UN-ARM VERIFY FAILED on thread %#llx\n", __FUNCTION__, __LINE__, thread);
+    }
+
     if(SYSTEM_VERSION_GREATER_THAN_OR_EQUAL_TO(@"18.4")) {
         if(kread32(thread + off_thread_mach_exc_info_os_reason) == OS_REASON_GUARD && kread32(thread + off_thread_mach_exc_info_exception_type) == 0) {
             kwrite32(thread + off_thread_mach_exc_info_os_reason, 0);
@@ -107,8 +144,23 @@ bool thread_resume_wrapper(mach_port_t machThread)
     return true;
 }
 
-void thread_set_pac_keys(uint64_t threadAddr, uint64_t keyA, uint64_t keyB)
+// Read both words back after writing: a skipped write means the gadget would
+// sign with the thread's PREVIOUS keys, producing a bad signature that would
+// later be dispatched into the target. false = do not use this thread to sign.
+bool thread_set_pac_keys(uint64_t threadAddr, uint64_t keyA, uint64_t keyB)
 {
+    if (!is_kaddr_valid(threadAddr))
+        return false;
     kwrite64(threadAddr + off_thread_machine_rop_pid, keyA);
     kwrite64(threadAddr + off_thread_machine_jop_pid, keyB);
+    uint64_t gotA = kread64(threadAddr + off_thread_machine_rop_pid);
+    uint64_t gotB = kread64(threadAddr + off_thread_machine_jop_pid);
+    if (gotA != keyA || gotB != keyB) {
+        printf("[%s:%d] key read-back mismatch (thread 0x%llx): A %s (in=0x%llx out=0x%llx), B %s (in=0x%llx out=0x%llx)\n",
+               __FUNCTION__, __LINE__, threadAddr,
+               gotA == keyA ? "ok" : "MISMATCH", keyA, gotA,
+               gotB == keyB ? "ok" : "MISMATCH", keyB, gotB);
+        return false;
+    }
+    return true;
 }

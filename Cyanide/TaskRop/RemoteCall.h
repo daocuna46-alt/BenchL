@@ -42,6 +42,11 @@ typedef enum {
     RemoteCallInitFailureLocalThread,
     RemoteCallInitFailureNoTargetThreads,
     RemoteCallInitFailureFirstExceptionTimeout,
+    RemoteCallInitFailureBootstrapGetPid,
+    RemoteCallInitFailureBootstrapPthreadCreate,
+    RemoteCallInitFailureBootstrapPthreadPort,
+    RemoteCallInitFailureBootstrapThreadKobject,
+    RemoteCallInitFailureSecondExceptionPort,
     RemoteCallInitFailureOther,
 } RemoteCallInitFailure;
 
@@ -58,7 +63,7 @@ int init_remote_call_with_first_exception_timeout(const char* process, bool useM
 int init_remote_call_original_thread_only_with_first_exception_timeout(const char* process, bool useMigFilterBypass, int firstExceptionTimeoutMS);
 uint64_t do_remote_call_stable(int timeout, const char *name, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x4, uint64_t x5, uint64_t x6, uint64_t x7);
 uint64_t do_remote_call_stable_addr(int timeout, uint64_t pcAddr, const char *name, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x4, uint64_t x5, uint64_t x6, uint64_t x7);
-void sign_state(uint64_t signingThread, arm_thread_state64_internal *state, uint64_t pc, uint64_t lr);
+bool sign_state(uint64_t signingThread, arm_thread_state64_internal *state, uint64_t pc, uint64_t lr);
 uint64_t remote_pac(uint64_t remoteThreadAddr, uint64_t address, uint64_t modifier);
 bool remote_read(uint64_t src, void *dst, uint64_t size);
 uint64_t remote_read64(uint64_t src);
@@ -81,6 +86,11 @@ int remote_call_set_stable_timeout_floor_ms(int timeoutMS);
 RemoteCallInitFailure remote_call_last_init_failure(void);
 uint32_t remote_call_last_init_failure_pid(void);
 const char *remote_call_init_failure_description(RemoteCallInitFailure failure);
+void remote_call_note_last_error(const char *msg);
+const char *remote_call_last_error(void);
+void remote_call_cache_pac_keys(uint64_t keyA, uint64_t keyB);
+bool remote_call_get_cached_pac_keys(uint64_t *keyA, uint64_t *keyB);
+void remote_call_clear_cached_pac_keys(void);
 
 #ifdef __OBJC__
 @class RemotePointer;
