@@ -109,6 +109,7 @@ typedef struct RemoteCallState {
     uint64_t trojanThreadAddr;
     int pid;
     bool success;
+    bool trojanParked;
     NSMutableArray<NSNumber *> *threadList;
     uint64_t trojanMem;
     uint64_t pacKeyA;
@@ -167,6 +168,7 @@ static void remote_call_pop_state(RemoteCallState *previous)
 #define g_RC_trojanThreadAddr      (remote_call_current_state()->trojanThreadAddr)
 #define g_RC_pid                   (remote_call_current_state()->pid)
 #define g_RC_success               (remote_call_current_state()->success)
+#define g_RC_trojanParked          (remote_call_current_state()->trojanParked)
 #define g_RC_threadList            (remote_call_current_state()->threadList)
 #define g_RC_trojanMem             (remote_call_current_state()->trojanMem)
 #define g_RC_pacKeyA               (remote_call_current_state()->pacKeyA)
@@ -887,6 +889,12 @@ static void rc_reply_crash_repark(ExceptionMessage *e, uint64_t parkPC,
            (unsigned long long)e->codeFirst,
            (unsigned long long)e->codeSecond,
            (unsigned long long)e->threadState.__pc);
+    remote_call_note_last_errorf("%s: crash trap exc=%u code=%#llx/%#llx pc=%#llx",
+                                 where ?: "unknown",
+                                 (unsigned)e->exception,
+                                 (unsigned long long)e->codeFirst,
+                                 (unsigned long long)e->codeSecond,
+                                 (unsigned long long)e->threadState.__pc);
 
     arm_thread_state64_internal parked = e->threadState;
     if (sign_state(g_RC_trojanThreadAddr, &parked, parkPC, parkLR))
@@ -908,15 +916,29 @@ static void rc_temp_stray_or_crash_reply(ExceptionMessage *e, const char *where)
         return;
 
     if (e->exception == EXC_GUARD) {
-        printf("[RC] temp call (%s): stray EXC_GUARD released\n",
-               where ?: "unknown");
+        printf("[RC] temp call (%s): stray EXC_GUARD released exc=%u code=%#llx/%#llx pc=%#llx\n",
+               where ?: "unknown", (unsigned)e->exception,
+               (unsigned long long)e->codeFirst,
+               (unsigned long long)e->codeSecond,
+               (unsigned long long)e->threadState.__pc);
+        remote_call_note_last_errorf("%s: stray EXC_GUARD exc=%u code=%#llx/%#llx pc=%#llx",
+                                     where ?: "unknown", (unsigned)e->exception,
+                                     (unsigned long long)e->codeFirst,
+                                     (unsigned long long)e->codeSecond,
+                                     (unsigned long long)e->threadState.__pc);
         reply_with_state(e, &e->threadState);
         g_RC_success = false;
+        // The trojan's own park trap is normally still queued behind the
+        // stray guard, so keep restore armed for the abort path.
+        g_RC_trojanParked = true;
         return;
     }
 
     rc_reply_crash_repark(e, FAKE_PC_TROJAN_CREATOR,
                           FAKE_LR_TROJAN_CREATOR, where);
+    // rc_reply_crash_repark redirects the trojan back to the creator
+    // sentinel, so its next trap will be a protocol park trap.
+    g_RC_trojanParked = true;
 }
 
 bool remote_call_current_success(void)
@@ -962,6 +984,7 @@ uint64_t do_remote_call_temp_internal(int timeout, const char *name,
     if (!pcAddr) {
         printf("[%s:%d] Unable to find symbol: %s\n",
                __FUNCTION__, __LINE__, name ?: "(null)");
+        remote_call_note_last_errorf("temp call %s: symbol not found", name ?: "(null)");
         g_RC_success = false;
         return 0;
     }
@@ -969,9 +992,13 @@ uint64_t do_remote_call_temp_internal(int timeout, const char *name,
     ExceptionMessage exc;
     if (!wait_exception(g_RC_firstExceptionPort, &exc, newTimeout, false)) {
         printf("[%s:%d] Don't receive first exception on original thread\n", __FUNCTION__, __LINE__);
+        remote_call_note_last_errorf("temp call %s: first trap timeout after %dms",
+                                     name ?: "(null)", newTimeout);
+        g_RC_trojanParked = false;
         g_RC_success = false;
         return 0;
     }
+    g_RC_trojanParked = false;
 
     if (!rc_exc_is_park_trap(&exc)) {
         rc_temp_stray_or_crash_reply(&exc, "temp first trap");
@@ -979,7 +1006,9 @@ uint64_t do_remote_call_temp_internal(int timeout, const char *name,
     }
     if (!kexploit_krw_ready()) {
         reply_with_state(&exc, &exc.threadState);
+        g_RC_trojanParked = true;
         g_RC_success = false;
+        remote_call_note_last_errorf("temp call %s: KRW lost before dispatch", name ?: "(null)");
         printf("[RC] KRW lost before temp dispatch; thread left parked\n");
         return 0;
     }
@@ -996,6 +1025,7 @@ uint64_t do_remote_call_temp_internal(int timeout, const char *name,
         printf("[%s:%d] sign_state failed for %s (first reply)\n", __FUNCTION__, __LINE__, name ?: "?");
         g_RC_success = false;
         reply_with_state(&exc, &exc.threadState);
+        g_RC_trojanParked = true;
         return 0;
     }
     reply_with_state(&exc, &exc.threadState);
@@ -1008,6 +1038,9 @@ uint64_t do_remote_call_temp_internal(int timeout, const char *name,
     ExceptionMessage exc2;
     if (!wait_exception(g_RC_firstExceptionPort, &exc2, newTimeout, false)) {
         printf("[%s:%d] Don't receive second exception on original thread\n", __FUNCTION__, __LINE__);
+        remote_call_note_last_errorf("temp call %s: return trap timeout after %dms",
+                                     name ?: "(null)", newTimeout);
+        g_RC_trojanParked = false;
         g_RC_success = false;
         return 0;
     }
@@ -1017,10 +1050,12 @@ uint64_t do_remote_call_temp_internal(int timeout, const char *name,
     }
     uint64_t retValue = exc2.threadState.__x[0];
     reply_with_state(&exc2, &exc2.threadState);
+    g_RC_trojanParked = true;
     if (remote_call_should_log_result(name, false))
         printf("[%s:%d] %s func's retValue = 0x%llx(%llu)\n", __FUNCTION__, __LINE__, name, retValue, retValue);
     if(strcmp(name, "getpid") == 0 && retValue == 0) {
         printf("[%s:%d] getpid failed\n", __FUNCTION__, __LINE__);
+        remote_call_note_last_errorf("temp call getpid returned 0");
         g_RC_success = false;
     }
     return retValue;
@@ -1049,6 +1084,7 @@ uint64_t do_remote_call_stable(int timeout, const char *name,
     uint64_t pcAddr = (uint64_t)dlsym(RTLD_DEFAULT, name);
     if (!pcAddr) {
         printf("[%s:%d] Unable to find symbol: %s\n", __FUNCTION__, __LINE__, name);
+        remote_call_note_last_errorf("stable call %s: symbol not found", name ?: "(null)");
         g_RC_success = false;
         pthread_mutex_unlock(&g_universal_ipc_mutex);
         return 0;
@@ -1078,6 +1114,8 @@ uint64_t do_remote_call_stable_addr_internal(int timeout, uint64_t pcAddr, const
         if (rc_vphone_bridge_unsafe_addr_call_name(name)) {
             printf("[VPHONE-BRIDGE] blocked unsafe addr-call name=%s addr=%#llx\n",
                    name ?: "(null)", pcAddr);
+            remote_call_note_last_errorf("stable call %s: blocked unsafe addr-call",
+                                         name ?: "(null)");
             g_RC_success = false;
             return 0;
         }
@@ -1089,6 +1127,8 @@ uint64_t do_remote_call_stable_addr_internal(int timeout, uint64_t pcAddr, const
 
     if (!pcAddr) {
         printf("[%s:%d] NULL function pointer: %s\n", __FUNCTION__, __LINE__, name ?: "(addr-call)");
+        remote_call_note_last_errorf("stable call %s: NULL function pointer",
+                                     name ?: "(addr-call)");
         g_RC_success = false;
         return 0;
     }
@@ -1098,6 +1138,8 @@ uint64_t do_remote_call_stable_addr_internal(int timeout, uint64_t pcAddr, const
     ExceptionMessage exc;
     if (!wait_exception(g_RC_secondExceptionPort, &exc, newTimeout, false)) {
         printf("[%s:%d] Don't receive first exception on new thread\n", __FUNCTION__, __LINE__);
+        remote_call_note_last_errorf("stable call %s: first trap timeout after %dms",
+                                     name ?: "(addr-call)", newTimeout);
         g_RC_success = false;
         return 0;
     }
@@ -1109,6 +1151,8 @@ uint64_t do_remote_call_stable_addr_internal(int timeout, uint64_t pcAddr, const
     if (!kexploit_krw_ready()) {
         reply_with_state(&exc, &exc.threadState);
         g_RC_success = false;
+        remote_call_note_last_errorf("stable call %s: KRW lost before dispatch",
+                                     name ?: "(addr-call)");
         printf("[RC] KRW lost before stable dispatch; thread left parked\n");
         return 0;
     }
@@ -1137,6 +1181,8 @@ uint64_t do_remote_call_stable_addr_internal(int timeout, uint64_t pcAddr, const
     ExceptionMessage exc2;
     if (!wait_exception(g_RC_secondExceptionPort, &exc2, newTimeout, false)) {
         printf("[%s:%d] Don't receive second exception on new thread\n", __FUNCTION__, __LINE__);
+        remote_call_note_last_errorf("stable call %s: return trap timeout after %dms",
+                                     name ?: "(addr-call)", newTimeout);
         g_RC_success = false;
         return 0;
     }
@@ -1156,18 +1202,31 @@ bool restore_trojan_thread(arm_thread_state64_internal *state)
     ExceptionMessage exc;
     int restoreTimeoutMS = g_RC_stableExceptionTimeoutFloorMS > 0 ? g_RC_stableExceptionTimeoutFloorMS : 20000;
     if (restoreTimeoutMS < 1000) restoreTimeoutMS = 1000;
+    if (!MACH_PORT_VALID(g_RC_firstExceptionPort)) {
+        g_RC_trojanParked = false;
+        return false;
+    }
+
     for (int attempt = 0; attempt < 4; attempt++) {
         if (!wait_exception(g_RC_firstExceptionPort, &exc, restoreTimeoutMS, false)) {
             printf("[%s:%d] Failed to receive exception while restoring within %dms\n",
                    __FUNCTION__, __LINE__, restoreTimeoutMS);
+            remote_call_note_last_errorf("restore: no trap within %dms", restoreTimeoutMS);
+            g_RC_trojanParked = false;
             return false;
         }
+        // The exception message has been consumed; the thread now waits for
+        // our reply, so it is no longer parked until we send one.
+        g_RC_trojanParked = false;
 
         if (rc_exc_is_park_trap(&exc)) {
             if (rc_pc_is_sentinel(state->__pc)) {
                 printf("[RC] refusing restore to protocol sentinel pc=%#llx\n",
                        (unsigned long long)state->__pc);
+                remote_call_note_last_errorf("restore: refusing sentinel original pc=%#llx",
+                                             (unsigned long long)state->__pc);
                 reply_with_state(&exc, &exc.threadState);
+                g_RC_trojanParked = true;
                 return false;
             }
 
@@ -1176,25 +1235,68 @@ bool restore_trojan_thread(arm_thread_state64_internal *state)
             if (!sign_state(g_RC_trojanThreadAddr, &restoreState,
                             restoreState.__pc, restoreState.__lr)) {
                 printf("[RC] restore signing failed; replying raw original state\n");
+                remote_call_note_last_errorf("restore: sign_state failed");
                 reply_with_state(&exc, state);
+                g_RC_trojanParked = false;
                 return false;
             }
             reply_with_state(&exc, &restoreState);
             *state = restoreState;
+            g_RC_trojanParked = false;
             return true;
         }
 
         if (exc.exception == EXC_GUARD) {
             reply_with_state(&exc, &exc.threadState);
+            // Trojan park trap (if this was a stray guard) is still queued.
+            g_RC_trojanParked = true;
             continue;
         }
 
         rc_reply_crash_repark(&exc, FAKE_PC_TROJAN_CREATOR,
                               FAKE_LR_TROJAN_CREATOR, "restore");
+        g_RC_trojanParked = true;
     }
 
     printf("[RC] restore failed: no park trap after retries\n");
+    remote_call_note_last_errorf("restore: no park trap after retries");
     return false;
+}
+
+// Called on every init abort path AFTER the initial hijack reply has been
+// sent (so the trojan thread is parked in the protocol sentinel loop).
+// Previously these paths skipped restore whenever a temp call failed and
+// cleared g_RC_success; the thread was then abandoned while still parked,
+// causing the game to freeze or crash once our exception ports were torn
+// down. Guard by g_RC_trojanParked so timeout paths never block again.
+static void rc_init_abort_restore(const char *where)
+{
+    if (!MACH_PORT_VALID(g_RC_firstExceptionPort)) {
+        printf("[RC] init abort (%s): no first exception port; skip restore\n",
+               where ?: "unknown");
+        return;
+    }
+    if (!g_RC_trojanParked) {
+        printf("[RC] init abort (%s): trojan state unknown/not parked; skip restore\n",
+               where ?: "unknown");
+        return;
+    }
+    if (!g_RC_trojanThreadAddr) {
+        printf("[RC] init abort (%s): missing trojan thread addr; skip restore\n",
+               where ?: "unknown");
+        return;
+    }
+    if (rc_pc_is_sentinel(g_RC_originalState.__pc)) {
+        printf("[RC] init abort (%s): original state pc is sentinel; skip restore\n",
+               where ?: "unknown");
+        return;
+    }
+
+    printf("[RC] init abort (%s): restoring trapped trojan thread\n",
+           where ?: "unknown");
+    bool restored = restore_trojan_thread(&g_RC_originalState);
+    printf("[RC] init abort (%s): restore %s\n", where ?: "unknown",
+           restored ? "ok" : "failed");
 }
 
 void abandon_remote_call(void) {
@@ -1240,6 +1342,7 @@ void abandon_remote_call_internal(void) {
     g_RC_trojanThreadAddr = 0;
     g_RC_pid = 0;
     g_RC_success = false;
+    g_RC_trojanParked = false;
     g_RC_creatingExtraThread = false;
     g_RC_vphoneBridge = false;
     g_RC_trojanMem = 0;
@@ -1280,8 +1383,11 @@ int destroy_remote_call_internal(void) {
     if (g_RC_creatingExtraThread) {
         do_remote_call_stable(-1, "pthread_exit", 0, 0, 0, 0, 0, 0, 0, 0);
     }
-    else {
+    else if (g_RC_trojanParked && MACH_PORT_VALID(g_RC_firstExceptionPort)) {
         restore_trojan_thread(&g_RC_originalState);
+    }
+    else {
+        printf("[RC] destroy: trojan not parked; skipping restore\n");
     }
 
     destroy_exception_port(g_RC_firstExceptionPort);
@@ -1308,6 +1414,7 @@ int destroy_remote_call_internal(void) {
     g_RC_trojanThreadAddr = 0;
     g_RC_pid = 0;
     g_RC_success = false;
+    g_RC_trojanParked = false;
     g_RC_creatingExtraThread = false;
     g_RC_vphoneBridge = false;
     g_RC_trojanMem = 0;
@@ -1558,6 +1665,8 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
     clear_remote_shmem_cache();
     remote_call_clear_cached_pac_keys();
     remote_call_note_init_failure(RemoteCallInitFailureNone, 0);
+    remote_call_note_last_error(NULL);
+    g_RC_trojanParked = false;
     g_RC_vphoneBridge = false;
 
     if (cyanide_vphone_debug_build() &&
@@ -1883,6 +1992,11 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
                (unsigned long long)exc.codeSecond,
                (unsigned long long)exc.threadState.__pc);
         reply_with_state(&exc, &exc.threadState);
+        remote_call_note_last_errorf("init: first trap is already a protocol sentinel exc=%u code=%#llx/%#llx pc=%#llx",
+                                     (unsigned)exc.exception,
+                                     (unsigned long long)exc.codeFirst,
+                                     (unsigned long long)exc.codeSecond,
+                                     (unsigned long long)exc.threadState.__pc);
         remote_call_note_init_failure(RemoteCallInitFailureOther, targetPid);
         abandon_remote_call();
         return -1;
@@ -1931,6 +2045,7 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
         return -1;
     }
     reply_with_state(&exc, &newState);
+    g_RC_trojanParked = true;
 
     if (g_RC_originalThreadOnly) {
         g_RC_creatingExtraThread = false;
@@ -1952,9 +2067,7 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
         printf("[%s:%d] remote_pac(FAKE_PC_TROJAN) failed (0x%llx) — restoring trapped thread, aborting hijack\n",
                __FUNCTION__, __LINE__, (unsigned long long)remoteCrashSigned);
         remote_call_note_init_failure(RemoteCallInitFailureOther, targetPid);
-        if (g_RC_success && MACH_PORT_VALID(g_RC_firstExceptionPort)) {
-            restore_trojan_thread(&g_RC_originalState);
-        }
+        rc_init_abort_restore("remote_pac");
         abandon_remote_call();
         return -1;
     }
@@ -1963,9 +2076,7 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
         printf("[%s:%d] bootstrap getpid failed before synthetic thread creation (rc_success=%d pid=%llu)\n",
                __FUNCTION__, __LINE__, g_RC_success ? 1 : 0, (unsigned long long)bootstrapPid);
         remote_call_note_init_failure(RemoteCallInitFailureBootstrapGetPid, targetPid);
-        if (g_RC_success && MACH_PORT_VALID(g_RC_firstExceptionPort)) {
-            restore_trojan_thread(&g_RC_originalState);
-        }
+        rc_init_abort_restore("bootstrap getpid");
         abandon_remote_call();
         return -1;
     }
@@ -1975,9 +2086,7 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
         printf("[%s:%d] pthread_create_suspended_np remote call failed rc_success=%d result=%llu\n",
                __FUNCTION__, __LINE__, g_RC_success ? 1 : 0, (unsigned long long)createResult);
         remote_call_note_init_failure(RemoteCallInitFailureBootstrapPthreadCreate, targetPid);
-        if (g_RC_success && MACH_PORT_VALID(g_RC_firstExceptionPort)) {
-            restore_trojan_thread(&g_RC_originalState);
-        }
+        rc_init_abort_restore("bootstrap pthread_create_suspended_np");
         abandon_remote_call();
         return -1;
     }
@@ -1988,10 +2097,9 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
     if (!pthreadAddr) {
         printf("[%s:%d] pthread_create_suspended_np did not write a pthread pointer\n",
                __FUNCTION__, __LINE__);
+        remote_call_note_last_errorf("bootstrap pthread_create_suspended_np wrote NULL pthread pointer");
         remote_call_note_init_failure(RemoteCallInitFailureBootstrapPthreadCreate, targetPid);
-        if (g_RC_success && MACH_PORT_VALID(g_RC_firstExceptionPort)) {
-            restore_trojan_thread(&g_RC_originalState);
-        }
+        rc_init_abort_restore("bootstrap pthread pointer");
         abandon_remote_call();
         return -1;
     }
@@ -2001,9 +2109,7 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
         printf("[%s:%d] pthread_mach_thread_np remote call failed (rc_success=%d port=%llu)\n",
                __FUNCTION__, __LINE__, g_RC_success ? 1 : 0, (unsigned long long)callThreadPort);
         remote_call_note_init_failure(RemoteCallInitFailureBootstrapPthreadPort, targetPid);
-        if (g_RC_success && MACH_PORT_VALID(g_RC_firstExceptionPort)) {
-            restore_trojan_thread(&g_RC_originalState);
-        }
+        rc_init_abort_restore("bootstrap pthread_mach_thread_np");
         abandon_remote_call();
         return -1;
     }
@@ -2011,10 +2117,10 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
     if (!is_kaddr_valid(g_RC_callThreadAddr)) {
         printf("[%s:%d] failed to resolve synthetic thread kobject port=0x%llx addr=%#llx\n",
                __FUNCTION__, __LINE__, callThreadPort, g_RC_callThreadAddr);
+        remote_call_note_last_errorf("bootstrap synthetic thread kobject invalid port=0x%llx addr=%#llx",
+                                     callThreadPort, g_RC_callThreadAddr);
         remote_call_note_init_failure(RemoteCallInitFailureBootstrapThreadKobject, targetPid);
-        if (g_RC_success && MACH_PORT_VALID(g_RC_firstExceptionPort)) {
-            restore_trojan_thread(&g_RC_originalState);
-        }
+        rc_init_abort_restore("bootstrap thread kobject");
         abandon_remote_call();
         return -1;
     }
@@ -2032,11 +2138,10 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
         if (!set_exception_port_on_thread(secondExceptionPort, g_RC_callThreadAddr, useMigFilterBypass)) {
             if(useMigFilterBypass)
                 mig_bypass_pause();
+            remote_call_note_last_errorf("init: failed to set second exception port on synthetic thread");
             remote_call_note_init_failure(RemoteCallInitFailureSecondExceptionPort, targetPid);
-            if (g_RC_success && MACH_PORT_VALID(g_RC_firstExceptionPort)) {
-                restore_trojan_thread(&g_RC_originalState);
-            }
-            destroy_remote_call();
+            rc_init_abort_restore("second exception port");
+            abandon_remote_call();
             return -1;
         }
     }
