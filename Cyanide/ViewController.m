@@ -539,6 +539,8 @@ static int benchl_try_attach_processes(NSString *bundleExecutable) {
     }
 
     int attached = 0;
+    NSMutableSet<NSNumber *> *triedPids = [NSMutableSet set];
+    NSMutableSet<NSNumber *> *triedProcs = [NSMutableSet set];
     for (NSString *candidate in candidates) {
         const char *cname = candidate.UTF8String;
         uint64_t proc = benchl_find_proc_matching(cname);
@@ -547,16 +549,32 @@ static int benchl_try_attach_processes(NSString *bundleExecutable) {
             continue;
         }
         uint32_t pid = kread32(proc + off_proc_p_pid);
+        NSNumber *procKey = [NSNumber numberWithUnsignedLongLong:proc];
+        NSNumber *pidKey = [NSNumber numberWithUnsignedInt:pid];
+        if ([triedProcs containsObject:procKey] ||
+            (pid != 0 && [triedPids containsObject:pidKey])) {
+            benchl_log(@"skip duplicate process=%s pid=%u proc=0x%llx (already attempted)",
+                       cname, pid, (unsigned long long)proc);
+            continue;
+        }
+        [triedProcs addObject:procKey];
+        if (pid != 0) [triedPids addObject:pidKey];
+
         uint64_t task = proc_task(proc);
         uint32_t excGuard = 0;
         if (is_kaddr_valid(task) && off_task_task_exc_guard) {
             excGuard = kread32(task + off_task_task_exc_guard);
         }
-        benchl_log(@"found process=%s pid=%u proc=0x%llx task=0x%llx exc_guard=0x%x",
-                   cname, pid, (unsigned long long)proc, (unsigned long long)task, excGuard);
+        char actualName[64] = {0};
+        const char *pn = proc_get_p_name(proc);
+        if (pn && pn[0]) strlcpy(actualName, pn, sizeof(actualName));
+        const char *targetName = actualName[0] ? actualName : cname;
+        benchl_log(@"found process=%s (candidate=%s) pid=%u proc=0x%llx task=0x%llx exc_guard=0x%x",
+                   targetName, cname, pid, (unsigned long long)proc,
+                   (unsigned long long)task, excGuard);
         g_RC_targetProcOverride = proc;
         uint64_t startNs = mach_absolute_time();
-        int initRc = init_remote_call(cname, false);
+        int initRc = init_remote_call(targetName, false);
         uint64_t endNs = mach_absolute_time();
         static mach_timebase_info_data_t tb;
         if (tb.denom == 0) mach_timebase_info(&tb);

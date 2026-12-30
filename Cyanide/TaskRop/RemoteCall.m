@@ -835,27 +835,39 @@ bool sign_state(uint64_t signingThread, arm_thread_state64_internal *state, uint
     return true;
 }
 
+static bool rc_addr_is_park_sentinel(uint64_t addr)
+{
+    uint64_t stripped = native_strip(addr);
+    return stripped == FAKE_PC_TROJAN_CREATOR ||
+           stripped == FAKE_LR_TROJAN_CREATOR ||
+           stripped == FAKE_PC_TROJAN ||
+           stripped == FAKE_LR_TROJAN;
+}
+
 // A healthy RPC thread is parked by deliberately faulting at one of these
 // sentinel addresses. Any other exception is a real dispatch crash or stray
 // guard trap and must never be interpreted as a return value.
+//
+// On PAC=1 devices the saved PC and EXC_BAD_ACCESS fault address (codeSecond)
+// carry pointer-auth bits, e.g. 0x7261450000000101 for sentinel 0x101. Both
+// values must strip to the same protocol sentinel; checking codeSecond alone
+// (or raw) would either miss healthy parks or misclassify a wild low-address
+// memory access from unrelated code as a park.
 static bool rc_exc_is_park_trap(const ExceptionMessage *e)
 {
     if (!e || e->exception != EXC_BAD_ACCESS)
         return false;
 
-    return e->codeSecond == FAKE_PC_TROJAN_CREATOR ||
-           e->codeSecond == FAKE_LR_TROJAN_CREATOR ||
-           e->codeSecond == FAKE_PC_TROJAN ||
-           e->codeSecond == FAKE_LR_TROJAN;
+    uint64_t faultAddr = e->codeSecond;
+    uint64_t pc = e->threadState.__pc;
+    if (!rc_addr_is_park_sentinel(faultAddr) || !rc_addr_is_park_sentinel(pc))
+        return false;
+    return native_strip(faultAddr) == native_strip(pc);
 }
 
 static bool rc_pc_is_sentinel(uint64_t pc)
 {
-    uint64_t stripped = native_strip(pc);
-    return stripped == FAKE_PC_TROJAN_CREATOR ||
-           stripped == FAKE_LR_TROJAN_CREATOR ||
-           stripped == FAKE_PC_TROJAN ||
-           stripped == FAKE_LR_TROJAN;
+    return rc_addr_is_park_sentinel(pc);
 }
 
 static uint64_t rc_injected_guard_code(void)
@@ -884,17 +896,21 @@ static void rc_reply_crash_repark(ExceptionMessage *e, uint64_t parkPC,
     if (!e)
         return;
 
-    printf("[RC] crash trap (%s): exc=%u code=%#llx/%#llx pc=%#llx; re-parking\n",
+    printf("[RC] crash trap (%s): exc=%u code=%#llx/%#llx(strip=%#llx) pc=%#llx(strip=%#llx); re-parking\n",
            where ?: "unknown", (unsigned)e->exception,
            (unsigned long long)e->codeFirst,
            (unsigned long long)e->codeSecond,
-           (unsigned long long)e->threadState.__pc);
-    remote_call_note_last_errorf("%s: crash trap exc=%u code=%#llx/%#llx pc=%#llx",
+           (unsigned long long)native_strip(e->codeSecond),
+           (unsigned long long)e->threadState.__pc,
+           (unsigned long long)native_strip(e->threadState.__pc));
+    remote_call_note_last_errorf("%s: crash trap exc=%u code=%#llx/%#llx(strip=%#llx) pc=%#llx(strip=%#llx)",
                                  where ?: "unknown",
                                  (unsigned)e->exception,
                                  (unsigned long long)e->codeFirst,
                                  (unsigned long long)e->codeSecond,
-                                 (unsigned long long)e->threadState.__pc);
+                                 (unsigned long long)native_strip(e->codeSecond),
+                                 (unsigned long long)e->threadState.__pc,
+                                 (unsigned long long)native_strip(e->threadState.__pc));
 
     arm_thread_state64_internal parked = e->threadState;
     if (sign_state(g_RC_trojanThreadAddr, &parked, parkPC, parkLR))
@@ -1986,17 +2002,21 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
 
     if (rc_exc_is_park_trap(&exc)) {
         printf("[RC] init first trap is already a protocol sentinel: "
-               "exc=%u code=%#llx/%#llx pc=%#llx; refusing hijack\n",
+               "exc=%u code=%#llx/%#llx(strip=%#llx) pc=%#llx(strip=%#llx); refusing hijack\n",
                (unsigned)exc.exception,
                (unsigned long long)exc.codeFirst,
                (unsigned long long)exc.codeSecond,
-               (unsigned long long)exc.threadState.__pc);
+               (unsigned long long)native_strip(exc.codeSecond),
+               (unsigned long long)exc.threadState.__pc,
+               (unsigned long long)native_strip(exc.threadState.__pc));
         reply_with_state(&exc, &exc.threadState);
-        remote_call_note_last_errorf("init: first trap is already a protocol sentinel exc=%u code=%#llx/%#llx pc=%#llx",
+        remote_call_note_last_errorf("init: first trap is already a protocol sentinel exc=%u code=%#llx/%#llx(strip=%#llx) pc=%#llx(strip=%#llx)",
                                      (unsigned)exc.exception,
                                      (unsigned long long)exc.codeFirst,
                                      (unsigned long long)exc.codeSecond,
-                                     (unsigned long long)exc.threadState.__pc);
+                                     (unsigned long long)native_strip(exc.codeSecond),
+                                     (unsigned long long)exc.threadState.__pc,
+                                     (unsigned long long)native_strip(exc.threadState.__pc));
         remote_call_note_init_failure(RemoteCallInitFailureOther, targetPid);
         abandon_remote_call();
         return -1;
