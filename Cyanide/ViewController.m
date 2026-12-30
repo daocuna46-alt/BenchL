@@ -286,6 +286,8 @@ static void benchl_log(NSString *fmt, ...) {
     NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     NSLog(@"[BENCHL] %@", msg);
+    NSString *persistLine = [msg stringByAppendingString:@"\n"];
+    log_write(persistLine.UTF8String);
     dispatch_async(dispatch_get_main_queue(), ^{
         UITextView *tv = g_bench_log_view;
         if (!tv) return;
@@ -602,7 +604,8 @@ static void benchl_flow(void) {
     benchl_log_device_info();
     benchl_log(@"kexploit_opa334 running...");
     int kres = kexploit_opa334();
-    benchl_log(@"kexploit_opa334 -> %d", kres);
+    const char *kerr = kexploit_last_error();
+    benchl_log(@"kexploit_opa334 -> %d error=%s", kres, (kerr && kerr[0]) ? kerr : "-");
     benchl_log_device_info();
     if (kres != 0) {
         benchl_log(@"kexploit failed; abort");
@@ -614,11 +617,16 @@ static void benchl_flow(void) {
     //    and has been observed to leave corrupted state on failure (kernel panic risk).
     benchl_log(@"lifting sandbox via SpringBoard borrow...");
     int sbx = -1;
-    if (init_remote_call("SpringBoard", false) == 0) {
+    int sbInit = init_remote_call("SpringBoard", false);
+    if (sbInit == 0) {
         sbx = escape_sbx_demo2_in_session();
         benchl_log(@"sandbox_extension -> %d", sbx);
-        destroy_remote_call();
+        int sbDestroy = destroy_remote_call();
+        benchl_log(@"SpringBoard remote call torn down -> %d", sbDestroy);
     } else {
+        const char *rcErr = remote_call_last_error();
+        benchl_log(@"SpringBoard init_remote_call -> %d error=%s", sbInit,
+                   (rcErr && rcErr[0]) ? rcErr : "-");
         benchl_log(@"SpringBoard remote call failed; trying patch_sandbox_ext as last resort...");
         sbx = patch_sandbox_ext();
         if (sbx != 0 || check_sandbox_var_rw() != 0) {
@@ -800,6 +808,9 @@ static void benchl_flow(void) {
     _busy = YES;
     _statusLabel.text = @"running...";
     _startButton.enabled = NO;
+    log_session_begin();
+    NSString *logPath = log_most_recent_session_path();
+    benchl_log(@"log file: %@", logPath ?: @"(unavailable)");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         benchl_flow();
         dispatch_async(dispatch_get_main_queue(), ^{
