@@ -701,10 +701,12 @@ static uint64_t blv_remote_page_size(void) {
 }
 
 static void blv_log_csflags(int pid) {
-    uint64_t buf = do_remote_call_stable(10, "malloc", 32, 0,0,0,0,0,0,0);
+    enum { BLV_CS_OPS_TEAMID = 14, BLV_CS_OPS_CLEAR_LV = 15 };
+
+    uint64_t buf = do_remote_call_stable(10, "malloc", 512, 0,0,0,0,0,0,0);
     if (!buf) return;
 
-    uint8_t zero[32] = {0};
+    uint8_t zero[512] = {0};
     remote_write(buf, zero, sizeof(zero));
 
     // CS_OPS_STATUS == 0.
@@ -714,6 +716,27 @@ static void blv_log_csflags(int pid) {
     uint32_t flags = blv_read32(buf);
     benchl_log(@"[LV] csops(pid=%d, STATUS) -> %lld flags=0x%08x",
                pid, (long long)(int64_t)result, flags);
+
+    // Best-effort Team ID diagnostic.
+    uint64_t teamResult = do_remote_call_stable(10, "csops",
+                                                (uint64_t)pid,
+                                                BLV_CS_OPS_TEAMID,
+                                                buf + 64, 256,
+                                                0,0,0,0);
+    char team[256] = {0};
+    remote_read(buf + 64, team, sizeof(team) - 1);
+    benchl_log(@"[LV] csops TEAMID -> %lld team='%s'",
+               (long long)(int64_t)teamResult, team);
+
+    // iOS normally rejects this with ENOTSUP, but trying it is harmless and
+    // gives one extra chance on builds where the operation is available.
+    uint64_t clearResult = do_remote_call_stable(10, "csops",
+                                                 (uint64_t)pid,
+                                                 BLV_CS_OPS_CLEAR_LV,
+                                                 0, 0,
+                                                 0,0,0,0);
+    benchl_log(@"[LV] csops CLEAR_LV -> %lld",
+               (long long)(int64_t)clearResult);
 
     do_remote_call_stable(5, "free", buf, 0,0,0,0,0,0,0);
 }
@@ -800,8 +823,14 @@ static uint64_t blv_find_fcntl_stub(uint64_t dyldBase) {
     };
 
     uint64_t found = 0;
-    for (size_t offset = 0; offset + sizeof(signature) <= scanSize; offset += 4) {
-        if (memcmp(buffer + offset, signature, sizeof(signature)) == 0) {
+    for (size_t offset = 0; offset + 12 <= scanSize; offset += 4) {
+        if (memcmp(buffer + offset, signature, sizeof(signature)) != 0) continue;
+
+        // Require the standard third instruction: ret.  This skips an
+        // accidental 8-byte match inside unrelated code.
+        uint32_t third = 0;
+        memcpy(&third, buffer + offset + 8, sizeof(third));
+        if (third == 0xD65F03C0u) {
             found = dyldBase + offset;
             break;
         }
