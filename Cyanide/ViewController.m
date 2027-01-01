@@ -33,6 +33,14 @@
 #import <string.h>
 #import <strings.h>
 #import <mach/mach_time.h>
+#import <mach/mach_vm.h>
+#import <mach-o/loader.h>
+
+extern kern_return_t mach_vm_protect(vm_map_t target_task,
+                                     mach_vm_address_t address,
+                                     mach_vm_size_t size,
+                                     boolean_t set_maximum,
+                                     vm_prot_t new_protection);
 
 extern bool gIsPACSupported;
 extern bool gIsA18Above;
@@ -617,6 +625,575 @@ static int benchl_try_attach_processes(NSString *bundleExecutable) {
     return attached;
 }
 
+//=====================================================================
+//  Remote dyld Library Validation bypass.
+//
+//  PUBG is a plain arm64 process, but dyld's private syscall stub
+//  dyld_fcntl is still present in the shared cache.  dyld calls it with
+//  F_CHECK_LV (98) immediately after registering the signature.  The stub
+//  is:
+//
+//      mov x16, #92
+//      svc #0x80
+//      ret
+//
+//  We redirect only the final ret to a 16-byte cave.  The real syscall still
+//  runs (important for F_ADDFILESIGS_RETURN), then the cave preserves its
+//  result for every command except F_CHECK_LV, whose EPERM result is turned
+//  into success:
+//
+//      cmp x1, #98
+//      b.ne real_return
+//      mov x0, #0
+//  real_return:
+//      ret
+//=====================================================================
+
+#define BLV_F_CHECK_LV              98
+#define BLV_TASK_DYLD_INFO          17
+#define BLV_NOP_INST                0xD503201Fu
+#ifndef VM_PROT_COPY
+#define VM_PROT_COPY                0x10
+#endif
+
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+    char seg[16];
+    char name[16];
+} blv_section_range_t;
+
+static uint32_t blv_read32(uint64_t addr) {
+    uint32_t value = 0;
+    remote_read(addr, &value, sizeof(value));
+    return value;
+}
+
+static uint64_t blv_remote_task_port(void) {
+    static uint64_t cachedPort = 0;
+    if (cachedPort) return cachedPort;
+
+    // mach_task_self_ is an exported data symbol in libsystem_kernel.  The
+    // shared cache is at the same slide in the target, so the local dlsym
+    // address is also the remote address of the per-process port name.
+    void *symbol = dlsym(RTLD_DEFAULT, "mach_task_self_");
+    if (!symbol) {
+        benchl_log(@"[LV] dlsym(mach_task_self_) failed");
+        return 0;
+    }
+
+    uint32_t port = 0;
+    uint64_t symbolAddr = (uint64_t)(uintptr_t)symbol;
+    if (!remote_read(symbolAddr, &port, sizeof(port)) || port == 0) {
+        benchl_log(@"[LV] cannot read remote mach_task_self_ at 0x%llx", symbolAddr);
+        return 0;
+    }
+
+    cachedPort = port;
+    benchl_log(@"[LV] mach_task_self_ var=0x%llx remote port=0x%x", symbolAddr, port);
+    return cachedPort;
+}
+
+static uint64_t blv_remote_page_size(void) {
+    uint64_t pageSize = do_remote_call_stable(10, "getpagesize", 0,0,0,0,0,0,0,0);
+    if (pageSize < 4096 || pageSize > 65536) pageSize = 4096;
+    return pageSize;
+}
+
+static void blv_log_csflags(int pid) {
+    uint64_t buf = do_remote_call_stable(10, "malloc", 32, 0,0,0,0,0,0,0);
+    if (!buf) return;
+
+    uint8_t zero[32] = {0};
+    remote_write(buf, zero, sizeof(zero));
+
+    // CS_OPS_STATUS == 0.
+    uint64_t result = do_remote_call_stable(10, "csops",
+                                            (uint64_t)pid, 0, buf, 4,
+                                            0,0,0,0);
+    uint32_t flags = blv_read32(buf);
+    benchl_log(@"[LV] csops(pid=%d, STATUS) -> %lld flags=0x%08x",
+               pid, (long long)(int64_t)result, flags);
+
+    do_remote_call_stable(5, "free", buf, 0,0,0,0,0,0,0);
+}
+
+static uint64_t blv_remote_dyld_base(uint64_t taskPort) {
+    uint64_t infoBuf = do_remote_call_stable(10, "malloc", 96, 0,0,0,0,0,0,0);
+    if (!infoBuf) return 0;
+
+    uint8_t zero[96] = {0};
+    remote_write(infoBuf, zero, sizeof(zero));
+
+    // struct task_dyld_info is 24 bytes; the count argument is a separate
+    // natural_t and must be initialised to TASK_DYLD_INFO_COUNT (6).
+    uint32_t initialCount = 6;
+    remote_write(infoBuf + 32, &initialCount, sizeof(initialCount));
+
+    uint64_t kr = do_remote_call_stable(20, "task_info",
+                                        taskPort, BLV_TASK_DYLD_INFO,
+                                        infoBuf, infoBuf + 32,
+                                        0,0,0,0);
+
+    uint8_t out[40] = {0};
+    remote_read(infoBuf, out, sizeof(out));
+    uint64_t allInfoAddr = 0;
+    uint64_t allInfoSize = 0;
+    uint32_t format = 0;
+    memcpy(&allInfoAddr, out + 0, sizeof(allInfoAddr));
+    memcpy(&allInfoSize, out + 8, sizeof(allInfoSize));
+    memcpy(&format, out + 16, sizeof(format));
+    uint32_t usedCount = blv_read32(infoBuf + 32);
+
+    benchl_log(@"[LV] task_info(DYLD) kr=%llu info=0x%llx size=%llu fmt=%u count=%u",
+               kr, allInfoAddr, allInfoSize, format, usedCount);
+
+    uint64_t dyldBase = 0;
+    if (kr == 0 && allInfoAddr) {
+        uint8_t infos[0x40] = {0};
+        if (remote_read(allInfoAddr, infos, sizeof(infos))) {
+            uint32_t version = 0;
+            uint32_t imageCount = 0;
+            memcpy(&version, infos + 0, sizeof(version));
+            memcpy(&imageCount, infos + 4, sizeof(imageCount));
+            memcpy(&dyldBase, infos + 0x20, sizeof(dyldBase));
+            benchl_log(@"[LV] all_image_infos@0x%llx version=%u images=%u dyld=0x%llx",
+                       allInfoAddr, version, imageCount, dyldBase);
+        }
+    }
+
+    do_remote_call_stable(5, "free", infoBuf, 0,0,0,0,0,0,0);
+
+    if (dyldBase) return dyldBase;
+
+    // Older/private symbol fallback.  A missing symbol only logs and returns 0.
+    uint64_t fallbackInfos = do_remote_call_stable(10, "_dyld_get_all_image_infos",
+                                                   0,0,0,0,0,0,0,0);
+    if (fallbackInfos) {
+        uint8_t infos[0x40] = {0};
+        if (remote_read(fallbackInfos, infos, sizeof(infos))) {
+            memcpy(&dyldBase, infos + 0x20, sizeof(dyldBase));
+            benchl_log(@"[LV] _dyld_get_all_image_infos -> 0x%llx dyld=0x%llx",
+                       fallbackInfos, dyldBase);
+        }
+    }
+    return dyldBase;
+}
+
+static uint64_t blv_find_fcntl_stub(uint64_t dyldBase) {
+    const size_t scanSize = 0x80000;
+    uint8_t *buffer = (uint8_t *)malloc(scanSize);
+    if (!buffer) return 0;
+
+    bool ok = remote_read(dyldBase, buffer, scanSize);
+    if (!ok) {
+        benchl_log(@"[LV] dyld stub scan read failed at 0x%llx size=0x%zx",
+                   dyldBase, scanSize);
+        free(buffer);
+        return 0;
+    }
+
+    // mov x16, #92 ; svc #0x80
+    static const uint8_t signature[8] = {
+        0x90, 0x0B, 0x80, 0xD2,
+        0x01, 0x10, 0x00, 0xD4
+    };
+
+    uint64_t found = 0;
+    for (size_t offset = 0; offset + sizeof(signature) <= scanSize; offset += 4) {
+        if (memcmp(buffer + offset, signature, sizeof(signature)) == 0) {
+            found = dyldBase + offset;
+            break;
+        }
+    }
+
+    free(buffer);
+    return found;
+}
+
+static int blv_parse_text_sections(uint64_t dyldBase,
+                                   uint64_t *textStart,
+                                   uint64_t *textSize,
+                                   uint64_t *segmentStart,
+                                   uint64_t *segmentSize,
+                                   blv_section_range_t *sections,
+                                   int sectionCapacity,
+                                   int *sectionCount) {
+    if (textStart) *textStart = 0;
+    if (textSize) *textSize = 0;
+    if (segmentStart) *segmentStart = 0;
+    if (segmentSize) *segmentSize = 0;
+    if (sectionCount) *sectionCount = 0;
+
+    struct mach_header_64 header;
+    if (!remote_read(dyldBase, &header, sizeof(header))) {
+        benchl_log(@"[LV] cannot read dyld Mach-O header at 0x%llx", dyldBase);
+        return -1;
+    }
+    if (header.magic != MH_MAGIC_64) {
+        benchl_log(@"[LV] dyld header magic=0x%x cputype=0x%x (want 0x%x)",
+                    header.magic, header.cputype, MH_MAGIC_64);
+        return -2;
+    }
+
+    uint32_t commandSize = header.sizeofcmds;
+    if (commandSize < sizeof(struct load_command) || commandSize > 0x40000) {
+        benchl_log(@"[LV] bad dyld sizeofcmds=%u", commandSize);
+        return -3;
+    }
+
+    uint8_t *commands = (uint8_t *)malloc(commandSize);
+    if (!commands) return -4;
+    if (!remote_read(dyldBase + sizeof(header), commands, commandSize)) {
+        free(commands);
+        return -5;
+    }
+
+    int count = 0;
+    int foundText = 0;
+    uintptr_t cursor = (uintptr_t)commands;
+    uintptr_t commandsEnd = cursor + commandSize;
+
+    while (cursor + sizeof(struct load_command) <= commandsEnd) {
+        struct load_command *load = (struct load_command *)cursor;
+        if (load->cmdsize < sizeof(struct load_command) ||
+            cursor + load->cmdsize > commandsEnd) {
+            break;
+        }
+
+        if (load->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *segment = (struct segment_command_64 *)load;
+            if (strncmp(segment->segname, "__TEXT", sizeof(segment->segname)) == 0) {
+                uint64_t slide = dyldBase - segment->vmaddr;
+                uint64_t segStart = slide + segment->vmaddr;
+                if (segmentStart) *segmentStart = segStart;
+                if (segmentSize) *segmentSize = segment->vmsize;
+
+                uint32_t sectionCount = segment->nsects;
+                struct section_64 *section = (struct section_64 *)(
+                    (uint8_t *)segment + sizeof(struct segment_command_64));
+
+                for (uint32_t i = 0; i < sectionCount; i++) {
+                    uintptr_t sectionAddr = (uintptr_t)(section + i);
+                    if (sectionAddr + sizeof(struct section_64) >
+                        cursor + load->cmdsize) {
+                        break;
+                    }
+
+                    if (count < sectionCapacity) {
+                        blv_section_range_t *range = &sections[count++];
+                        range->start = slide + section[i].addr;
+                        range->end = range->start + section[i].size;
+                        strlcpy(range->seg, section[i].segname, sizeof(range->seg));
+                        strlcpy(range->name, section[i].sectname, sizeof(range->name));
+
+                        if (strcmp(section[i].sectname, "__text") == 0) {
+                            foundText = 1;
+                            if (textStart) *textStart = range->start;
+                            if (textSize) *textSize = section[i].size;
+                        }
+                    }
+                }
+            }
+        }
+
+        cursor += load->cmdsize;
+    }
+
+    free(commands);
+    if (sectionCount) *sectionCount = count;
+    return foundText ? 0 : -6;
+}
+
+static int blv_compare_sections(const void *a, const void *b) {
+    const blv_section_range_t *ra = (const blv_section_range_t *)a;
+    const blv_section_range_t *rb = (const blv_section_range_t *)b;
+    if (ra->start < rb->start) return -1;
+    if (ra->start > rb->start) return 1;
+    return 0;
+}
+
+static bool blv_range_is_padding(uint64_t addr, size_t length) {
+    if (length < 16 || (length & 3) != 0) return false;
+    uint8_t bytes[32] = {0};
+    if (length > sizeof(bytes)) length = sizeof(bytes);
+    if (!remote_read(addr, bytes, length)) return false;
+
+    for (size_t i = 0; i + 4 <= length; i += 4) {
+        uint32_t word = 0;
+        memcpy(&word, bytes + i, sizeof(word));
+        if (word != 0 && word != BLV_NOP_INST) return false;
+    }
+    return true;
+}
+
+static uint64_t blv_find_section_gap_cave(blv_section_range_t *sections,
+                                          int count,
+                                          uint64_t segmentStart,
+                                          uint64_t segmentSize) {
+    if (!sections || count <= 0 || !segmentStart || segmentSize < 64) return 0;
+
+    qsort(sections, count, sizeof(sections[0]), blv_compare_sections);
+    uint64_t segmentEnd = segmentStart + segmentSize;
+    uint64_t cursor = segmentStart;
+
+    for (int i = 0; i < count; i++) {
+        uint64_t nextStart = sections[i].start;
+        uint64_t aligned = (cursor + 3) & ~3ULL;
+
+        if (nextStart > aligned + 16 && nextStart <= segmentEnd) {
+            if (blv_range_is_padding(aligned, 16)) return aligned;
+        }
+
+        if (sections[i].end > cursor) cursor = sections[i].end;
+        if (cursor > segmentEnd) cursor = segmentEnd;
+    }
+
+    uint64_t aligned = (cursor + 3) & ~3ULL;
+    if (segmentEnd > aligned + 16 && blv_range_is_padding(aligned, 16)) {
+        return aligned;
+    }
+    return 0;
+}
+
+static uint64_t blv_find_nop_cave(uint64_t textStart, uint64_t textSize) {
+    if (!textStart || textSize < 16 || textSize > 16ULL * 1024 * 1024) return 0;
+
+    const size_t chunkSize = 0x4000;
+    uint8_t *chunk = (uint8_t *)malloc(chunkSize);
+    if (!chunk) return 0;
+
+    uint64_t offset = 0;
+    uint64_t result = 0;
+    while (offset < textSize) {
+        size_t available = chunkSize;
+        if (offset + available > textSize) {
+            available = (size_t)(textSize - offset);
+        }
+
+        if (remote_read(textStart + offset, chunk, available)) {
+            for (size_t i = 0; i + 16 <= available; i += 4) {
+                bool allNops = true;
+                for (int j = 0; j < 4; j++) {
+                    uint32_t word = 0;
+                    memcpy(&word, chunk + i + j * 4, sizeof(word));
+                    if (word != BLV_NOP_INST) {
+                        allNops = false;
+                        break;
+                    }
+                }
+                if (allNops) {
+                    result = textStart + offset + i;
+                    break;
+                }
+            }
+        }
+
+        if (result || available < chunkSize) break;
+        offset += chunkSize - 32;
+    }
+
+    free(chunk);
+    return result;
+}
+
+static bool blv_protect_range(uint64_t taskPort,
+                              uint64_t address,
+                              uint64_t length,
+                              vm_prot_t protection,
+                              uint64_t pageSize,
+                              const char *tag) {
+    uint64_t start = address & ~(pageSize - 1);
+    uint64_t end = (address + length + pageSize - 1) & ~(pageSize - 1);
+
+    for (uint64_t page = start; page < end; page += pageSize) {
+        uint64_t kr = do_remote_call_stable(20, "mach_vm_protect",
+                                            taskPort, page, pageSize, 0,
+                                            (uint64_t)protection,
+                                            0,0,0);
+        if (kr != 0) {
+            benchl_log(@"[LV] mach_vm_protect(%@) page=0x%llx prot=0x%x -> %llu",
+                       [NSString stringWithUTF8String:tag], page,
+                       (unsigned)protection, kr);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool benchl_install_dyld_lv_bypass(void) {
+    int pid = remote_call_current_pid();
+    if (pid <= 0) {
+        benchl_log(@"[LV] no active remote session");
+        return false;
+    }
+
+    blv_log_csflags(pid);
+
+    uint64_t taskPort = blv_remote_task_port();
+    if (!taskPort) return false;
+
+    uint64_t pageSize = blv_remote_page_size();
+    benchl_log(@"[LV] remote page size=%llu", pageSize);
+
+    uint64_t dyldBase = blv_remote_dyld_base(taskPort);
+    if (!dyldBase) {
+        benchl_log(@"[LV] cannot resolve remote dyld base");
+        return false;
+    }
+    benchl_log(@"[LV] dyld base=0x%llx", dyldBase);
+
+    uint64_t fcntlAddr = blv_find_fcntl_stub(dyldBase);
+    if (!fcntlAddr) {
+        benchl_log(@"[LV] dyld_fcntl syscall signature not found");
+        return false;
+    }
+
+    uint32_t original[4] = {0};
+    remote_read(fcntlAddr, original, sizeof(original));
+    benchl_log(@"[LV] dyld_fcntl=0x%llx words=%08x %08x %08x %08x",
+               fcntlAddr, original[0], original[1], original[2], original[3]);
+
+    if (original[0] != 0xD2800B90u ||
+        original[1] != 0xD4001001u ||
+        original[2] != 0xD65F03C0u) {
+        benchl_log(@"[LV] unexpected dyld_fcntl stub; refusing patch");
+        return false;
+    }
+
+    uint64_t textStart = 0, textSize = 0;
+    uint64_t segmentStart = 0, segmentSize = 0;
+    blv_section_range_t sections[160];
+    memset(sections, 0, sizeof(sections));
+    int sectionCount = 0;
+
+    int parseRc = blv_parse_text_sections(dyldBase, &textStart, &textSize,
+                                          &segmentStart, &segmentSize,
+                                          sections, 160, &sectionCount);
+    benchl_log(@"[LV] Mach-O sections rc=%d count=%d __text=0x%llx+0x%llx __TEXT=0x%llx+0x%llx",
+               parseRc, sectionCount, textStart, textSize,
+               segmentStart, segmentSize);
+
+    uint64_t cave = 0;
+    if (parseRc == 0) {
+        cave = blv_find_section_gap_cave(sections, sectionCount,
+                                        segmentStart, segmentSize);
+        if (cave) benchl_log(@"[LV] selected section-gap cave=0x%llx", cave);
+    }
+
+    if (!cave && textStart && textSize) {
+        cave = blv_find_nop_cave(textStart, textSize);
+        if (cave) benchl_log(@"[LV] selected __text NOP cave=0x%llx", cave);
+    }
+
+    if (!cave) {
+        cave = blv_find_nop_cave(dyldBase, 0x80000);
+        if (cave) benchl_log(@"[LV] selected fallback NOP cave=0x%llx", cave);
+    }
+
+    if (!cave) {
+        benchl_log(@"[LV] no executable padding cave found");
+        return false;
+    }
+
+    // Position-independent cave, 16 bytes:
+    //  0: cmp x1, #98
+    //  4: b.ne +8
+    //  8: mov x0, #0
+    // 12: ret
+    uint32_t caveCode[4] = {
+        0xF101883Fu,
+        0x54000041u,
+        0xD2800000u,
+        0xD65F03C0u
+    };
+
+    // Patch the final ret at dyld_fcntl+8, after the real SVC has returned.
+    uint64_t patchSite = fcntlAddr + 8;
+    int64_t patchDelta = (int64_t)cave - (int64_t)patchSite;
+    if ((patchDelta & 3) != 0 ||
+        patchDelta < -(128LL * 1024 * 1024) ||
+        patchDelta >= (128LL * 1024 * 1024)) {
+        benchl_log(@"[LV] ret->cave delta invalid: %lld", patchDelta);
+        return false;
+    }
+    uint32_t patchInstruction = 0x14000000u |
+        ((uint32_t)(patchDelta / 4) & 0x03FFFFFFu);
+
+    uint64_t stage = do_remote_call_stable(10, "malloc", 64, 0,0,0,0,0,0,0);
+    if (!stage) {
+        benchl_log(@"[LV] remote staging malloc failed");
+        return false;
+    }
+
+    uint8_t blob[64] = {0};
+    memcpy(blob + 0, caveCode, sizeof(caveCode));
+    memcpy(blob + 32, &patchInstruction, sizeof(patchInstruction));
+    if (!remote_write(stage, blob, sizeof(blob))) {
+        benchl_log(@"[LV] cannot write patch staging buffer");
+        do_remote_call_stable(5, "free", stage, 0,0,0,0,0,0,0);
+        return false;
+    }
+
+    bool unprotected = blv_protect_range(taskPort, cave, sizeof(caveCode),
+                                         VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY,
+                                         pageSize, "cave-rw") &&
+                       blv_protect_range(taskPort, patchSite, 4,
+                                         VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY,
+                                         pageSize, "fcntl-rw");
+    if (!unprotected) {
+        benchl_log(@"[LV] VM_PROT_COPY unprotect failed; no patch committed");
+        do_remote_call_stable(5, "free", stage, 0,0,0,0,0,0,0);
+        return false;
+    }
+
+    uint64_t copyCave = do_remote_call_stable(20, "memcpy",
+                                              cave, stage, sizeof(caveCode),
+                                              0,0,0,0,0);
+    uint64_t copyPatch = do_remote_call_stable(20, "memcpy",
+                                               patchSite, stage + 32, 4,
+                                               0,0,0,0,0);
+    benchl_log(@"[LV] memcpy cave=0x%llx fcntl=0x%llx", copyCave, copyPatch);
+
+    // Compare through the target's virtual address space, not through the
+    // local shmem alias, to catch COW/object mismatches.
+    uint64_t cmpCave = do_remote_call_stable(20, "memcmp",
+                                             cave, stage, sizeof(caveCode),
+                                             0,0,0,0,0);
+    uint64_t cmpPatch = do_remote_call_stable(20, "memcmp",
+                                              patchSite, stage + 32, 4,
+                                              0,0,0,0,0);
+    bool verified = (cmpCave == 0 && cmpPatch == 0);
+    benchl_log(@"[LV] verify memcmp cave=%llu patch=%llu (%s)",
+               cmpCave, cmpPatch, verified ? "ok" : "mismatch");
+
+    do_remote_call_stable(10, "sys_icache_invalidate",
+                          cave, sizeof(caveCode), 0,0,0,0,0,0);
+    do_remote_call_stable(10, "sys_icache_invalidate",
+                          fcntlAddr, 16, 0,0,0,0,0,0);
+
+    // Return both patched pages to the normal signed-code protection.
+    blv_protect_range(taskPort, cave, sizeof(caveCode),
+                      VM_PROT_READ | VM_PROT_EXECUTE,
+                      pageSize, "cave-rx");
+    blv_protect_range(taskPort, fcntlAddr, 16,
+                      VM_PROT_READ | VM_PROT_EXECUTE,
+                      pageSize, "fcntl-rx");
+
+    do_remote_call_stable(10, "sys_icache_invalidate",
+                          cave, sizeof(caveCode), 0,0,0,0,0,0);
+    do_remote_call_stable(10, "sys_icache_invalidate",
+                          fcntlAddr, 16, 0,0,0,0,0,0);
+
+    do_remote_call_stable(5, "free", stage, 0,0,0,0,0,0,0);
+
+    if (verified) {
+        benchl_log(@"[LV] dyld F_CHECK_LV hook active at fcntl=0x%llx cave=0x%llx",
+                   fcntlAddr, cave);
+    }
+    return verified;
+}
+
 static void benchl_flow(void) {
     benchl_log(@"=== BenchL start ===");
     benchl_log_device_info();
@@ -721,12 +1298,20 @@ static void benchl_flow(void) {
     }
     benchl_log(@"remote call live in pid=%d", remote_call_current_pid());
 
+    benchl_log(@"[LV] installing remote dyld library-validation bypass...");
+    bool lvPatched = benchl_install_dyld_lv_bypass();
+    benchl_log(@"[LV] bypass install result=%@; continuing to dlopen",
+               lvPatched ? @"ok" : @"failed");
+
     uint64_t pathMem = remote_alloc_str(dst.UTF8String);
     if (!pathMem) {
         benchl_log(@"remote malloc failed");
         destroy_remote_call();
         return;
     }
+    // Clear any stale loader error before the real dlopen.
+    do_remote_call_stable(5, "dlerror", 0, 0, 0, 0, 0, 0, 0, 0);
+
     // RTLD_LAZY is 0x1 on Darwin, not 0. Passing 0 is not a valid RTLD flag.
     uint64_t handle = do_remote_call_stable(30, "dlopen", pathMem, RTLD_LAZY, 0, 0, 0, 0, 0, 0);
     benchl_log(@"remote dlopen (RTLD_LAZY=0x%x) -> 0x%llx", RTLD_LAZY, handle);
@@ -736,10 +1321,14 @@ static void benchl_flow(void) {
     } else {
         uint64_t errStr = do_remote_call_stable(10, "dlerror", 0, 0, 0, 0, 0, 0, 0, 0);
         if (errStr) {
-            char buf[256] = {0};
+            char buf[2048] = {0};
             if (remote_read(errStr, buf, sizeof(buf) - 1)) {
                 benchl_log(@"dlerror: %s", buf);
+            } else {
+                benchl_log(@"dlerror at 0x%llx but remote_read failed", errStr);
             }
+        } else {
+            benchl_log(@"dlerror returned NULL after failed dlopen");
         }
         do_remote_call_stable(5, "free", pathMem, 0, 0, 0, 0, 0, 0, 0);
     }
