@@ -1034,17 +1034,31 @@ static bool blv_protect_range(uint64_t taskPort,
     uint64_t start = address & ~(pageSize - 1);
     uint64_t end = (address + length + pageSize - 1) & ~(pageSize - 1);
 
+    uint64_t posixProtection = (uint64_t)protection &
+        (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+
     for (uint64_t page = start; page < end; page += pageSize) {
         uint64_t kr = do_remote_call_stable(20, "mach_vm_protect",
                                             taskPort, page, pageSize, 0,
                                             (uint64_t)protection,
                                             0,0,0);
-        if (kr != 0) {
-            benchl_log(@"[LV] mach_vm_protect(%@) page=0x%llx prot=0x%x -> %llu",
-                       [NSString stringWithUTF8String:tag], page,
-                       (unsigned)protection, kr);
-            return false;
+        if (kr == 0) continue;
+
+        // Some hardened configurations reject the Mach call but still accept
+        // the equivalent POSIX protection change from inside the process.
+        uint64_t mr = do_remote_call_stable(10, "mprotect",
+                                            page, pageSize, posixProtection,
+                                            0,0,0,0,0);
+        if (mr == 0) {
+            benchl_log(@"[LV] %@ page=0x%llx mach_vm_protect=%llu but mprotect(0x%llx) ok",
+                       [NSString stringWithUTF8String:tag], page, kr, posixProtection);
+            continue;
         }
+
+        benchl_log(@"[LV] protect(%@) page=0x%llx prot=0x%x mach=%llu mprotect=%llu",
+                   [NSString stringWithUTF8String:tag], page,
+                   (unsigned)protection, kr, mr);
+        return false;
     }
     return true;
 }
