@@ -122,6 +122,7 @@ typedef struct RemoteCallState {
     int stableExceptionTimeoutFloorMS;
     bool originalThreadOnly;
     bool vphoneBridge;
+    bool targetUsesPAC;
 } RemoteCallState;
 
 static RemoteCallState g_RC_defaultState = { .success = true, .stableExceptionTimeoutFloorMS = 10000 };
@@ -181,6 +182,7 @@ static void remote_call_pop_state(RemoteCallState *previous)
 #define g_RC_stableExceptionTimeoutFloorMS (remote_call_current_state()->stableExceptionTimeoutFloorMS)
 #define g_RC_originalThreadOnly      (remote_call_current_state()->originalThreadOnly)
 #define g_RC_vphoneBridge            (remote_call_current_state()->vphoneBridge)
+#define g_RC_targetUsesPAC           (remote_call_current_state()->targetUsesPAC)
 
 static void remote_call_note_init_failure(RemoteCallInitFailure failure, uint32_t pid)
 {
@@ -790,11 +792,21 @@ void remote_call_clear_cached_pac_keys(void)
     g_RC_pacKeyB = 0;
 }
 
+static bool rc_thread_state_has_pac_bits(const arm_thread_state64_internal *state)
+{
+    if (!state) return false;
+    return state->__pc != native_strip(state->__pc) ||
+           state->__lr != native_strip(state->__lr);
+}
+
 bool sign_state(uint64_t signingThread, arm_thread_state64_internal *state, uint64_t pc, uint64_t lr)
 {
     reap_dead_port_names_if_needed("sign_state");
 
-    if(gIsPACSupported) {
+    // Only sign for arm64e targets. An arm64 (non-PAC ABI) process treats
+    // signed pointers as wild addresses: a PAC-tagged PC faults on fetch and
+    // a PAC-tagged LR faults on ret.
+    if (gIsPACSupported && g_RC_targetUsesPAC) {
         uint64_t diver = 0;
         diver = (uint64_t)state->__flags & __DARWIN_ARM_THREAD_STATE64_USER_DIVERSIFIER_MASK;
         uint64_t discPC = ptrauth_blend_discriminator_wrapper(diver, ptrauth_string_discriminator_special("pc"));
@@ -2000,6 +2012,14 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
     printf("[RemoteCall] Thread trapped — hijacking execution inside %s.\n", process);
     memcpy(&g_RC_originalState, &exc.threadState, sizeof(arm_thread_state64_internal));
 
+    // Decide PAC signing per target, not per device: system daemons run the
+    // arm64e ABI (signed pc/lr in the trap state) while App Store apps such as
+    // ShadowTrackerExtra run the plain arm64 ABI (clean 39-bit pc/lr).
+    g_RC_targetUsesPAC = gIsPACSupported && rc_thread_state_has_pac_bits(&exc.threadState);
+    printf("[RemoteCall] target ABI pac=%d (pc=%#llx lr=%#llx)\n", g_RC_targetUsesPAC ? 1 : 0,
+           (unsigned long long)exc.threadState.__pc,
+           (unsigned long long)exc.threadState.__lr);
+
     if (rc_exc_is_park_trap(&exc)) {
         printf("[RC] init first trap is already a protocol sentinel: "
                "exc=%u code=%#llx/%#llx(strip=%#llx) pc=%#llx(strip=%#llx); refusing hijack\n",
@@ -2029,7 +2049,7 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
     // trapped in our exception port and provably alive. Later signs reuse
     // these instead of re-reading a thread that may have exited (zero-fill
     // keys would produce bad signatures that poison the target's PC).
-    if (gIsPACSupported) {
+    if (g_RC_targetUsesPAC) {
         uint64_t kA = thread_get_rop_pid(g_RC_trojanThreadAddr);
         uint64_t kB = thread_get_jop_pid(g_RC_trojanThreadAddr);
         if (kA || kB) {
@@ -2082,7 +2102,9 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
     g_RC_vmMap = task_get_vm_map(g_RC_taskAddr);
     g_RC_success = true;
 
-    uint64_t remoteCrashSigned = remote_pac(g_RC_trojanThreadAddr, FAKE_PC_TROJAN, 0);
+    uint64_t remoteCrashSigned = g_RC_targetUsesPAC
+        ? remote_pac(g_RC_trojanThreadAddr, FAKE_PC_TROJAN, 0)
+        : FAKE_PC_TROJAN;
     if (remoteCrashSigned == 0 || native_strip(remoteCrashSigned) != native_strip(FAKE_PC_TROJAN)) {
         printf("[%s:%d] remote_pac(FAKE_PC_TROJAN) failed (0x%llx) — restoring trapped thread, aborting hijack\n",
                __FUNCTION__, __LINE__, (unsigned long long)remoteCrashSigned);
