@@ -33,7 +33,6 @@
 #import <string.h>
 #import <strings.h>
 #import <mach/mach_time.h>
-#import <mach/mach_vm.h>
 #import <mach-o/loader.h>
 
 extern kern_return_t mach_vm_protect(vm_map_t target_task,
