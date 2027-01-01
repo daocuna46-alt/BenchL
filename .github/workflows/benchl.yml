@@ -18,16 +18,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: waruhachi/theos-action@v2.4.6
-
       - name: build Bench tweak
         run: |
           set -euo pipefail
-          make -C tweak clean
-          make -C tweak FINALPACKAGE=1
-          DYLIB=$(find tweak/.theos -name 'Bench.dylib' | head -n1)
-          test -n "$DYLIB"
-          cp "$DYLIB" bench/Bench.dylib
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang++ -target arm64-apple-ios14.0 -isysroot "$SDK" \
+            -std=c++17 -fobjc-arc -O2 -dynamiclib \
+            -install_name @executable_path/Frameworks/Bench.dylib \
+            -framework UIKit -framework QuartzCore -framework CoreGraphics -framework Foundation \
+            tweak/Tweak.mm -o bench/Bench.dylib
           lipo -info bench/Bench.dylib
           file bench/Bench.dylib
 
