@@ -842,8 +842,18 @@ bool sign_state(uint64_t signingThread, arm_thread_state64_internal *state, uint
         return true;
     }
 
-    if (pc) state->__pc = pc;
-    if (lr) state->__lr = lr;
+    // Callers may hand us a pointer that is already PAC-signed by our own
+    // arm64e app (dlsym returns signed pointers there). The target runs the
+    // plain arm64 ABI, so strip the signature before writing its state.
+    if (pc) {
+        state->__pc = native_strip(pc);
+        state->__flags &= ~__DARWIN_ARM_THREAD_STATE64_FLAGS_KERNEL_SIGNED_PC;
+    }
+    if (lr) {
+        state->__lr = native_strip(lr);
+        state->__flags &= ~(__DARWIN_ARM_THREAD_STATE64_FLAGS_KERNEL_SIGNED_LR |
+                            __DARWIN_ARM_THREAD_STATE64_FLAGS_IB_SIGNED_LR);
+    }
     return true;
 }
 
@@ -1109,7 +1119,7 @@ uint64_t do_remote_call_stable(int timeout, const char *name,
         return res;
     }
 
-    uint64_t pcAddr = (uint64_t)dlsym(RTLD_DEFAULT, name);
+    uint64_t pcAddr = native_strip((uint64_t)dlsym(RTLD_DEFAULT, name));
     if (!pcAddr) {
         printf("[%s:%d] Unable to find symbol: %s\n", __FUNCTION__, __LINE__, name);
         remote_call_note_last_errorf("stable call %s: symbol not found", name ?: "(null)");
